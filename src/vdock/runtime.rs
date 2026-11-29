@@ -32,7 +32,10 @@ pub(super) fn with_dock_h<T>(h: HWND, f: impl FnOnce(&mut Dock) -> T) -> Option<
 }
 
 pub(super) unsafe extern "system" fn content_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let (mx, my) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
+    // Mouse position in screen coordinates (the GPU window is wider than the dock), then local.
+    let mut sp = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+    if matches!(m, WM_MOUSEMOVE | WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP) { let _ = ClientToScreen(h, &mut sp); }
+    let local = |d: &Dock| { let (ox, oy, _, _) = d.content_rect(d.reveal); ((sp.x - ox) as f32, (sp.y - oy) as f32) };
     match m {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
@@ -42,9 +45,9 @@ pub(super) unsafe extern "system" fn content_proc(h: HWND, m: u32, wp: WPARAM, l
                     let _ = TrackMouseEvent(&mut tme);
                 }
                 let prev = d.hover_local().and_then(|(x, y)| d.hit(x, y));
-                let (ox, oy, _, _) = d.content_rect(d.reveal);
-                d.hover = Some((mx + ox as f32, my + oy as f32));
+                d.hover = Some((sp.x as f32, sp.y as f32));
                 d.leave_at = None;
+                let (mx, my) = local(d);
                 if d.cfg.magnify { d.start_anim(); } else if d.hit(mx, my) != prev { d.draw_content(); }
             });
             return LRESULT(0);
@@ -56,8 +59,8 @@ pub(super) unsafe extern "system" fn content_proc(h: HWND, m: u32, wp: WPARAM, l
         WM_LBUTTONUP | WM_MBUTTONUP => {
             preview::dismiss();
             // Anything that opens a menu / waits runs outside the dock borrow.
-            let target = with_dock_h(h, |d| d.hit(mx, my).map(|i| (i, d.items[i].kind, d.anchor(i)))).flatten();
-            dbg(&format!("mouse up at ({mx},{my}) msg={m:#x} -> {:?}", target.map(|t| (t.0, t.1))));
+            let target = with_dock_h(h, |d| { let (mx, my) = local(d); d.hit(mx, my).map(|i| (i, d.items[i].kind, d.anchor(i))) }).flatten();
+            dbg(&format!("mouse up at ({},{}) msg={m:#x} -> {:?}", sp.x, sp.y, target.map(|t| (t.0, t.1))));
             match target {
                 Some((_, Kind::Tray, a)) => { dbg("click on ^"); open_tray_flyout(a) }
                 Some((i, _, _)) => { with_dock_h(h, |d| d.click(i, m == WM_MBUTTONUP)); }
@@ -67,7 +70,7 @@ pub(super) unsafe extern "system" fn content_proc(h: HWND, m: u32, wp: WPARAM, l
         }
         WM_RBUTTONUP => {
             preview::dismiss();
-            let Some((it, a)) = with_dock_h(h, |d| d.hit(mx, my).map(|i| (d.items[i].clone(), d.anchor(i)))).flatten() else { return LRESULT(0) };
+            let Some((it, a)) = with_dock_h(h, |d| { let (mx, my) = local(d); d.hit(mx, my).map(|i| (d.items[i].clone(), d.anchor(i))) }).flatten() else { return LRESULT(0) };
             item_context_menu(h, &it, a);
             return LRESULT(0);
         }
@@ -196,6 +199,7 @@ pub(super) unsafe fn teardown_followers(v: &mut Vec<Dock>) {
         let _ = KillTimer(f.content, T_ANIM);
         if f.appbar { let mut ab = appbar_data(f.content); SHAppBarMessage(ABM_REMOVE, &mut ab); f.appbar = false; }
         f.content_surf.free();
+        f.gpu = None;
         let _ = DestroyWindow(f.content);
         let _ = DestroyWindow(f.body);
     }
@@ -341,7 +345,7 @@ pub(super) unsafe fn restore(d: &mut Dock) {
 
 /// Last-resort: called from the panic hook so a crash never leaves the user without a taskbar.
 pub fn emergency_restore() {
-    unsafe { show_taskbars(true); }
+    unsafe { tbmirror::ghost(false); show_taskbars(true); }
 }
 
 /// Cleans up whatever an older Vire build (or a crash) may have left on the Windows taskbar.
@@ -362,7 +366,8 @@ pub(super) unsafe fn new_dock(app: Arc<Mutex<AppState>>, shared: Option<Arc<Shar
     let cfg = VdCfg { enabled: false, edge: Edge::Bottom, autohide: false, magnify: true, clock: true, style: 0, material: Material::Acrylic, pins: vec![], unpinned: vec![] };
     let (icon_tx, icon_rx) = channel();
     Dock {
-        cfg, app, body, content, content_surf: Surface::new(), shared, active: false, items: vec![], icons: HashMap::new(), icon_tx, icon_rx, icon_wait: std::collections::HashSet::new(), icon_tries: HashMap::new(), win_keys: HashMap::new(), pin_exe: HashMap::new(), order: Vec::new(),
+        cfg, app, body, content, content_surf: Surface::new(), shared,
+        gpu_mode: !content.is_invalid() && GetWindowLongPtrW(content, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP.0 as isize != 0, gpu: None, win_rect: (0, 0, 0, 0), active: false, items: vec![], icons: HashMap::new(), icon_tx, icon_rx, icon_wait: std::collections::HashSet::new(), icon_tries: HashMap::new(), win_keys: HashMap::new(), pin_exe: HashMap::new(), order: Vec::new(),
         hover: None, scales: vec![], reveal: 1.0, reveal_target: 1.0, leave_at: None, appbar: false, tick: 0, clock: (String::new(), String::new()),
         fullscreen: false, shown: false, geo: Geo { s: 1.0, slot: 56.0, icon: 44.0, max_icon: 68.0, thick: 62.0, refl_gap: 0.0, refl_len: 0.0, over: 64.0, pad: 0.0, margin: 8.0, len: 100.0, lens: vec![], mon: RECT::default() },
         anim: false, menu_open: false, body_drawn: None, mon_rect: None, light: false, luma: 0.0, luma_set: false, bounce: Vec::new(),
@@ -416,7 +421,7 @@ pub(super) unsafe fn thread_main(shared: Arc<Shared>, app: Arc<Mutex<AppState>>,
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    DOCKS.with(|d| for k in d.borrow_mut().iter_mut() { k.content_surf.free(); });
+    DOCKS.with(|d| for k in d.borrow_mut().iter_mut() { k.content_surf.free(); k.gpu = None; });
 }
 
 /// One dock's two windows: the glass slab and the icons layer above it.
@@ -434,7 +439,9 @@ pub(super) unsafe fn create_dock_windows(owner: HWND, hinst: windows::Win32::Fou
         let none: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
         let _ = DwmSetWindowAttribute(body, DWMWA_BORDER_COLOR, &none as *const _ as *const _, 4);
     }
-    // Icons layer: owned by the slab, so it always stays above it.
-    let content = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, w!("VireDockContent"), w!("Vire Dock"), WS_POPUP, 0, 0, 1, 1, body, None, hinst, None).unwrap_or_default();
+    // Icons layer: owned by the slab, so it always stays above it. GPU path: composition swap
+    // chain (no redirection bitmap); otherwise a per-pixel-alpha layered window.
+    let surface = if crate::gpu2d::usable() { WS_EX_NOREDIRECTIONBITMAP } else { WS_EX_LAYERED };
+    let content = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | surface, w!("VireDockContent"), w!("Vire Dock"), WS_POPUP, 0, 0, 1, 1, body, None, hinst, None).unwrap_or_default();
     (body, content)
 }

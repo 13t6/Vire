@@ -174,6 +174,12 @@ struct Dock {
     body: HWND,
     content: HWND,
     content_surf: Surface,
+    /// The icons layer is drawn by Direct2D and shown through DirectComposition (see gpu2d.rs);
+    /// false = CPU canvas + UpdateLayeredWindow.
+    gpu_mode: bool,
+    gpu: Option<crate::gpu2d::Gpu2d>,
+    /// Last position/size given to the GPU content window.
+    win_rect: (i32, i32, i32, i32),
     shared: Option<Arc<Shared>>,
     /// True while Vire Dock has taken over from the Windows taskbar.
     active: bool,

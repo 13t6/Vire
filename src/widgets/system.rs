@@ -77,8 +77,11 @@ impl Widget for SysWidget {
         let (w, h) = (c.w as f32, c.h as f32);
         let card = R { x: 4.0 * s, y: 4.0 * s, w: w - 8.0 * s, h: h - 8.0 * s };
         let rad = 22.0 * s;
-        fill_rrect(c, card, rad, |fy| rgba(255, 255, 255, (0.16 - 0.07 * fy) * op));
-        stroke_rrect(c, card, rad, 1.2 * s, |fy| rgba(255, 255, 255, (0.50 - 0.32 * fy) * op));
+        // Smoked glass: a dark tint under the white ink keeps the text readable on any wallpaper,
+        // white ones included; the thin light rim and top sheen keep it looking like glass.
+        fill_rrect(c, card, rad, |fy| rgba(16, 18, 28, (0.66 - 0.10 * fy) * op));
+        fill_rrect(c, R { h: card.h * 0.45, ..card }, rad, |fy| rgba(255, 255, 255, 0.07 * (1.0 - fy) * op));
+        stroke_rrect(c, card, rad, 1.2 * s, |fy| rgba(255, 255, 255, (0.40 - 0.24 * fy) * op));
 
         let cpu = self.cpu();
         let (rp, ru, rt) = ram();
@@ -99,7 +102,7 @@ impl Widget for SysWidget {
             let lm = text_mask_ex(label, font, 600, "Segoe UI", 0);
             let vm = text_mask_ex(val, font, 400, "Segoe UI", 0);
             draw_mask(c, &lm, card.x + pad, y, rgba(255, 255, 255, 0.92 * op));
-            draw_mask(c, &vm, card.x + card.w - pad - vm.w as f32, y, rgba(255, 255, 255, 0.70 * op));
+            draw_mask(c, &vm, card.x + card.w - pad - vm.w as f32, y, rgba(255, 255, 255, 0.82 * op));
             let by = y + lm.h as f32 + 5.0 * s;
             let bh = (6.0 * s).max(4.0);
             let bw = card.w - 2.0 * pad;

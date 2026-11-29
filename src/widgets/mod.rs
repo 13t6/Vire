@@ -18,6 +18,7 @@ pub mod clock;
 mod host;
 pub mod system;
 pub mod viz;
+pub mod weather;
 
 pub use host::start;
 
@@ -92,7 +93,7 @@ pub struct KindInfo {
 
 /// Every widget Vire knows. **Register new widgets here.**
 pub fn kinds() -> &'static [KindInfo] {
-    static KINDS: [KindInfo; 4] = [clock::INFO, viz::INFO, calendar::INFO, system::INFO];
+    static KINDS: [KindInfo; 5] = [clock::INFO, viz::INFO, calendar::INFO, system::INFO, weather::INFO];
     &KINDS
 }
 

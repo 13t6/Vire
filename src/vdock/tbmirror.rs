@@ -47,13 +47,18 @@ pub(super) fn start() {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let Ok(auto) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else { STARTED.store(false, Ordering::SeqCst); return };
         let Ok(all) = auto.CreateTrueCondition() else { STARTED.store(false, Ordering::SeqCst); return };
-        let mut round = 0u32;
+        let _ = THREAD.set(std::thread::current());
+        let begin = Instant::now();
+        let mut dev_done = false;
+        let mut last_read: Option<Instant> = None;
         let mut revealed: Option<Instant> = None;
         let mut reveal_end: Option<Instant> = None;
         loop {
-            // A press asked for by the dock is carried out within 100 ms (retried for ~3 s while the
-            // taskbar's buttons are still loading); the contents are re-read once a second.
-            if round == 80 {
+            // Idle: asleep (woken at once by `request`); it wakes once a second to re-read the taskbar.
+            // A press asked for by the dock is carried out immediately (retried for ~5 s while the
+            // taskbar's buttons are still loading).
+            if !dev_done && begin.elapsed() > Duration::from_secs(8) {
+                dev_done = true;
                 // Dev aid: VIRE_DEV_PRESS=start|clock|quick|hidden presses that button once.
                 let a = match std::env::var("VIRE_DEV_PRESS").unwrap_or_default().as_str() {
                     "start" => Some(TbAct::Start), "clock" => Some(TbAct::Clock), "quick" => Some(TbAct::QuickSettings), "hidden" => Some(TbAct::HiddenIcons), _ => None };
@@ -62,12 +67,14 @@ pub(super) fn start() {
             let pending = ACT.lock().ok().and_then(|g| *g);
             if let Some((act, t)) = pending {
                 let ok = press(&auto, &all, act);
-                if !ok && revealed.is_none() && round % 10 == 0 {
+                if !ok && revealed.is_none() {
                     // An auto-hidden taskbar exposes no buttons. Let it show for a moment (it stays
                     // invisible: it is clipped to one pixel) so its buttons can be pressed.
                     dbg("taskbar press: buttons not available -> letting the taskbar show for a moment");
+                    ghost(true);
                     set_taskbar_autohide(false);
                     revealed = Some(Instant::now());
+                    clip_now(); // Explorer drops the 1-px clip when it un-hides: put it back at once
                 }
                 if ok || t.elapsed() > Duration::from_secs(5) {
                     if let Ok(mut g) = ACT.lock() { if g.map_or(false, |(a, _)| a == act) { *g = None; } }
@@ -75,17 +82,53 @@ pub(super) fn start() {
                 }
             }
             if let Some(t) = reveal_end {
-                if Instant::now() >= t { set_taskbar_autohide(true); revealed = None; reveal_end = None; }
+                if Instant::now() >= t {
+                    set_taskbar_autohide(true);
+                    // Let Explorer finish sliding it away before it becomes visible-capable again.
+                    for _ in 0..40 { clip_now(); std::thread::sleep(Duration::from_millis(10)); }
+                    ghost(false);
+                    revealed = None; reveal_end = None;
+                }
             }
-            if round % 10 == 0 {
+            if last_read.map_or(true, |t| t.elapsed() >= Duration::from_millis(900)) {
+                last_read = Some(Instant::now());
                 if let Some(list) = read(&auto, &all) {
                     if let Ok(mut g) = SNAP.lock() { *g = Some((Instant::now(), list)); }
                 }
             }
-            round = round.wrapping_add(1);
-            std::thread::sleep(Duration::from_millis(100));
+            if revealed.is_some() {
+                // While the taskbar is un-hidden keep it clipped away and wake up fast, so it is never visible.
+                for _ in 0..12 { clip_now(); std::thread::sleep(Duration::from_millis(4)); }
+                continue;
+            }
+            let busy = ACT.lock().map_or(false, |g| g.is_some());
+            if !busy { std::thread::park_timeout(Duration::from_millis(1000)); } else { std::thread::sleep(Duration::from_millis(30)); }
         }
     });
+}
+
+static THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+/// Makes the Windows taskbars fully transparent (on) or normal again (off). Used while the taskbar is
+/// un-hidden for a moment so its buttons can be pressed: it must never be seen then.
+pub(super) unsafe fn ghost(on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED};
+    for h in taskbars() {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if on {
+            if ex & WS_EX_LAYERED.0 as isize == 0 { SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize); }
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+        } else if ex & WS_EX_LAYERED.0 as isize != 0 {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+        }
+    }
+}
+
+/// Clips every Windows taskbar to one pixel, unconditionally (cheap; Explorer may reset it at any moment).
+unsafe fn clip_now() {
+    for h in taskbars() {
+        if IsWindowVisible(h).as_bool() { SetWindowRgn(h, CreateRectRgn(0, 0, 1, 1), false); }
+    }
 }
 
 /// What the dock wants pressed on the real Windows taskbar.
@@ -100,6 +143,7 @@ static ACT: Mutex<Option<(TbAct, Instant)>> = Mutex::new(None);
 pub(super) fn request(act: TbAct) -> bool {
     if !STARTED.load(Ordering::SeqCst) { return false; }
     if let Ok(mut g) = ACT.lock() { *g = Some((act, Instant::now())); }
+    if let Some(t) = THREAD.get() { t.unpark(); }
     true
 }
 

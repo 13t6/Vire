@@ -42,6 +42,8 @@ pub struct ClockCfg {
     /// Fixed UTC offset in minutes; None = this PC's own time zone.
     pub tz: Option<i32>,
     pub show_tz: bool,
+    /// Dark "smoked glass" card behind the clock: readable on any wallpaper, white ones included.
+    pub smoke: bool,
 }
 
 impl Default for ClockCfg { fn default() -> Self { ClockCfg::preset(4) } }
@@ -49,7 +51,7 @@ impl Default for ClockCfg { fn default() -> Self { ClockCfg::preset(4) } }
 impl ClockCfg {
     /// Settings that make a style look the way it was designed (the user can change any of them after).
     pub fn preset(style: u8) -> ClockCfg {
-        let base = ClockCfg { style, font: String::new(), size: 100.0, color: [255, 255, 255], align: 1, opacity: 1.0, blur: false, shadow: 0.5, glow: 0.0, show_date: true, show_seconds: false, hour24: true, tz: None, show_tz: false };
+        let base = ClockCfg { style, font: String::new(), size: 100.0, color: [255, 255, 255], align: 1, opacity: 1.0, blur: false, shadow: 0.5, glow: 0.0, show_date: true, show_seconds: false, hour24: true, tz: None, show_tz: false, smoke: false };
         match style {
             0 => ClockCfg { align: 0, shadow: 0.35, ..base },
             1 => ClockCfg { align: 1, shadow: 0.4, ..base },
@@ -140,11 +142,20 @@ impl Widget for Clock {
         let total_h = time_h * 0.86 + if dm.is_some() { gap + date_h + rule_h } else { 0.0 };
         let top = ((h - total_h) / 2.0).max(2.0);
 
+        // Smoked-glass card: dark tint + light rim, so the white text reads on a white wallpaper too.
+        if cfg.smoke && !lk.card {
+            let card = R { x: 6.0 * s, y: 6.0 * s, w: w - 12.0 * s, h: h - 12.0 * s };
+            let rad = 26.0 * s;
+            fill_rrect(c, card, rad, |fy| rgba(16, 18, 28, (0.66 - 0.10 * fy) * cfg.opacity));
+            fill_rrect(c, R { h: card.h * 0.45, ..card }, rad, |fy| rgba(255, 255, 255, 0.07 * (1.0 - fy) * cfg.opacity));
+            stroke_rrect(c, card, rad, 1.2 * s, |fy| rgba(255, 255, 255, (0.40 - 0.24 * fy) * cfg.opacity));
+        }
         // Card (Glass Clock).
         if lk.card {
             let card = R { x: 6.0 * s, y: 6.0 * s, w: w - 12.0 * s, h: h - 12.0 * s };
             let rad = 30.0 * s;
             fill_rrect(c, R { x: card.x, y: card.y + 5.0 * s, w: card.w, h: card.h }, rad, |_| rgba(0, 0, 0, 0.18 * cfg.opacity));
+            if cfg.smoke { fill_rrect(c, card, rad, |fy| rgba(16, 18, 28, (0.60 - 0.10 * fy) * cfg.opacity)); }
             fill_rrect(c, card, rad, |fy| rgba(255, 255, 255, (0.16 - 0.08 * fy) * cfg.opacity));
             fill_rrect(c, R { x: card.x, y: card.y, w: card.w, h: card.h * 0.5 }, rad, |fy| rgba(255, 255, 255, 0.10 * (1.0 - fy) * cfg.opacity));
             stroke_rrect(c, card, rad, 1.2 * s, |fy| rgba(255, 255, 255, (0.55 - 0.35 * fy) * cfg.opacity));
@@ -266,7 +277,7 @@ fn customize(ui: &mut Ui, v: &mut Value) -> bool {
     let mut style_changed = false;
     kit::row(ui, "Kiểu đồng hồ", |ui| {
         let r = kit::combo(ui, "clock_style", cfg.style as usize, &STYLES);
-        if let Some(i) = r { cfg = ClockCfg { size: cfg.size, hour24: cfg.hour24, tz: cfg.tz, show_tz: cfg.show_tz, show_seconds: cfg.show_seconds, ..ClockCfg::preset(i as u8) }; style_changed = true; }
+        if let Some(i) = r { cfg = ClockCfg { size: cfg.size, hour24: cfg.hour24, tz: cfg.tz, show_tz: cfg.show_tz, show_seconds: cfg.show_seconds, smoke: cfg.smoke, ..ClockCfg::preset(i as u8) }; style_changed = true; }
         style_changed
     });
     kit::row(ui, "Phông chữ", |ui| {
@@ -279,6 +290,7 @@ fn customize(ui: &mut Ui, v: &mut Value) -> bool {
     kit::row(ui, "Căn lề", |ui| { if let Some(i) = kit::segmented(ui, &["Trái", "Giữa", "Phải"], cfg.align as usize) { cfg.align = i as u8; true } else { false } });
     kit::slider_row(ui, "Độ trong suốt", &mut cfg.opacity, 0.15..=1.0, |v| format!("{:.0}%", v * 100.0));
     kit::row(ui, "Làm mờ nền (kính mờ)", |ui| kit::toggle(ui, &mut cfg.blur).changed());
+    kit::row(ui, "Nền kính khói (dễ đọc trên nền sáng)", |ui| kit::toggle(ui, &mut cfg.smoke).changed());
     kit::slider_row(ui, "Đổ bóng", &mut cfg.shadow, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
     kit::slider_row(ui, "Phát sáng", &mut cfg.glow, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
     kit::row(ui, "Hiện ngày", |ui| kit::toggle(ui, &mut cfg.show_date).changed());

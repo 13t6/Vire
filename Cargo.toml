@@ -1,6 +1,6 @@
 ﻿[package]
 name = "vire"
-version = "1.9.0"
+version = "1.9.2"
 edition = "2021"
 description = "Vire - live wallpaper & dock taskbar for Windows"
 build = "build.rs"
@@ -22,12 +22,21 @@ version = "=0.58.0"
 features = [
     "implement",
     "Foundation",
+    "Foundation_Numerics",
     "Storage",
     "Storage_Streams",
     "Media_Transcoding",
     "Media_MediaProperties",
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_UI_Shell_Common",
@@ -41,6 +50,7 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_UI_Controls",
     "Win32_Media_Audio",
+    "Win32_Networking_WinHttp",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_Storage_EnhancedStorage",

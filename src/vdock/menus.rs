@@ -160,6 +160,20 @@ pub(super) unsafe fn item_context_menu(h: HWND, it: &Item, a: Anchor) {
     }
 }
 
+/// Another process's window made fully transparent (on) / normal again (off), so it can be moved
+/// without being seen at its old place.
+unsafe fn fade(h: HWND, on: bool) {
+    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    let lay = WS_EX_LAYERED.0 as isize;
+    if on {
+        if ex & lay == 0 { SetWindowLongPtrW(h, GWL_EXSTYLE, ex | lay); }
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+    } else if ex & lay != 0 {
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !lay);
+    }
+}
+
 /// Left-click on "^": Windows' own "hidden icons" flyout (the real tray icons — click, right-click,
 /// Exit… all work). Win+B puts keyboard focus in the notification area even while the real
 /// taskbar is hidden; Enter then opens the flyout. We only press Enter once focus really is there
@@ -168,7 +182,7 @@ pub(super) unsafe fn open_tray_flyout(a: Anchor) {
     let prev = GetForegroundWindow().0 as isize; // HWND isn't Send; carry it as a number
     // Preferred: press the real taskbar's "show hidden icons" button (no keystrokes — nothing can
     // leak into a remote-desktop window in front). Fallback: Win+B, then Enter once focus is there.
-    let pressed = tbmirror::request(tbmirror::TbAct::HiddenIcons);
+    let pressed = foreground_is_remote() && tbmirror::request(tbmirror::TbAct::HiddenIcons);
     dbg(&format!("flyout: click, pressed the taskbar button = {pressed}"));
     if !pressed { send_keys(&[VK_LWIN, VIRTUAL_KEY(b'B' as u16)]); }
     std::thread::spawn(move || unsafe {
@@ -185,10 +199,14 @@ pub(super) unsafe fn open_tray_flyout(a: Anchor) {
             std::thread::sleep(Duration::from_millis(120));
             send_keys(&[VK_RETURN]);
         }
-        // Wait for the flyout, then place it.
+        // Wait for the flyout, then place it. It is polled every millisecond and made fully transparent
+        // the instant it shows, so it never appears at the taskbar's spot first and jumps to the dock.
         let find = || FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), PCWSTR::null()).ok().filter(|f| IsWindowVisible(*f).as_bool());
         let mut fly = None;
-        for _ in 0..40 { std::thread::sleep(Duration::from_millis(25)); if let Some(f) = find() { fly = Some(f); break; } }
+        for _ in 0..1500 {
+            std::thread::sleep(Duration::from_millis(1));
+            if let Some(f) = find() { fade(f, true); fly = Some(f); break; }
+        }
         dbg(&format!("flyout: window found={}", fly.is_some()));
         let Some(f) = fly else { return };
         let mut r = RECT::default();
@@ -204,6 +222,8 @@ pub(super) unsafe fn open_tray_flyout(a: Anchor) {
             y = y.max(a.mon.top + 8).min(a.mon.bottom - hgt - 8);
             let _ = SetWindowPos(f, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
+        std::thread::sleep(Duration::from_millis(40)); // let DWM present the new position first
+        fade(f, false);
         // When the flyout closes, hand the keyboard back to the app you were using.
         while find().is_some() { std::thread::sleep(Duration::from_millis(150)); }
         std::thread::sleep(Duration::from_millis(120));

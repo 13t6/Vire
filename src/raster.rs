@@ -359,3 +359,29 @@ pub fn glow_disc(c: &mut Canvas, cx: f32, cy: f32, rx: f32, ry: f32, col: Rgba, 
         }
     }
 }
+/// A measured line of text (size from the GDI mask, so CPU and GPU paths lay out identically).
+pub struct TextRun { pub s: String, pub px: i32, pub weight: i32, pub w: i32, pub h: i32 }
+
+pub fn measure(text: &str, px: i32, weight: i32) -> TextRun {
+    let m = text_mask(text, px, weight);
+    TextRun { s: text.to_owned(), px, weight, w: m.w, h: m.h }
+}
+
+/// The drawing operations the dock needs, implemented by the CPU canvas and by Direct2D
+/// (`crate::gpu2d`), so one paint routine serves both.
+pub trait Painter {
+    fn fill_rrect(&mut self, r: R, rad: f32, shade: impl Fn(f32) -> Rgba);
+    fn stroke_rrect(&mut self, r: R, rad: f32, width: f32, shade: impl Fn(f32) -> Rgba);
+    fn image(&mut self, img: &Img, dst: R, opacity: f32);
+    fn text(&mut self, t: &TextRun, x: f32, y: f32, col: Rgba);
+    /// See [`Canvas::reflect`]: mirrors what has been drawn so far.
+    fn mirror(&mut self, edge: u8, base: i32, gap: i32, len: i32, alpha0: f32);
+}
+
+impl Painter for Canvas {
+    fn fill_rrect(&mut self, r: R, rad: f32, shade: impl Fn(f32) -> Rgba) { fill_rrect(self, r, rad, shade) }
+    fn stroke_rrect(&mut self, r: R, rad: f32, width: f32, shade: impl Fn(f32) -> Rgba) { stroke_rrect(self, r, rad, width, shade) }
+    fn image(&mut self, img: &Img, dst: R, opacity: f32) { draw_img(self, img, dst, opacity) }
+    fn text(&mut self, t: &TextRun, x: f32, y: f32, col: Rgba) { draw_mask(self, &text_mask(&t.s, t.px, t.weight), x, y, col) }
+    fn mirror(&mut self, edge: u8, base: i32, gap: i32, len: i32, alpha0: f32) { self.reflect(edge, base, gap, len, alpha0) }
+}

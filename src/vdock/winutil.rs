@@ -73,6 +73,7 @@ pub(super) unsafe fn foreground_is_remote() -> bool {
 pub(super) unsafe fn send_keys(keys: &[VIRTUAL_KEY]) {
     // Synthetic keys go to the foreground window: never into a remote session.
     if foreground_is_remote() { dbg("send_keys: a remote-desktop window is in front -> not sending"); return; }
+    dbg("send_keys");
     let mut inputs = Vec::new();
     let mk = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,

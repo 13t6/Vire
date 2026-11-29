@@ -8,6 +8,7 @@ mod desktop;
 mod dsp;
 mod engine;
 mod gpu;
+mod gpu2d;
 mod img;
 mod lyrics;
 mod media;
@@ -153,11 +154,17 @@ fn main() {
 
     vdock::enable_dark_menus();
     // Any unexpected crash gives the Windows taskbar back before the process ends.
-    std::panic::set_hook(Box::new(|_| vdock::emergency_restore()));
+    std::panic::set_hook(Box::new(|i| { vdock::dbg(&format!("PANIC: {i}")); vdock::emergency_restore(); }));
     // STA COM on the UI thread: WIC, the file dialog and winit's drag & drop all need it.
     unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
     let start_in_tray = std::env::args().any(|a| a == "--tray");
     let state = Arc::new(Mutex::new(model::AppState::load()));
+    // Opt out of Windows' "efficiency mode" (EcoQoS): the Dock must react at once after sitting idle.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE};
+        let st = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED, StateMask: 0 };
+        let _ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st as *const _ as *const _, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+    }
     // Always listed in the Windows search box / Start menu (a shortcut that follows the exe).
     autostart::set_start_shortcut(true);
     let engine = engine::Engine::start();

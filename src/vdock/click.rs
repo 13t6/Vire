@@ -6,11 +6,13 @@ impl Dock {
     pub(super) unsafe fn click(&mut self, i: usize, middle: bool) {
         let it = self.items[i].clone();
         match it.kind {
-            // The real taskbar's own buttons are pressed (see tbmirror); keystrokes are only the
-            // fallback, and are never sent while a remote-desktop window is in front.
-            Kind::Start => if !tbmirror::request(tbmirror::TbAct::Start) { send_keys(&[VK_LWIN]) },
-            Kind::Clock => if !tbmirror::request(tbmirror::TbAct::Clock) { send_keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]) },
-            Kind::Control => if !tbmirror::request(tbmirror::TbAct::QuickSettings) { send_keys(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]) },
+            // Normally the Windows shortcuts are used: instant and with no side effects. Only while a
+            // remote-desktop window (UltraViewer, AnyDesk…) is in front — it would forward the keys to
+            // the other computer — the real taskbar's button is pressed instead (see tbmirror); that
+            // briefly un-hides the taskbar, so it is the exception.
+            Kind::Start => if foreground_is_remote() { tbmirror::request(tbmirror::TbAct::Start); } else { send_keys(&[VK_LWIN]) },
+            Kind::Clock => if foreground_is_remote() { tbmirror::request(tbmirror::TbAct::Clock); } else { send_keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]) },
+            Kind::Control => if foreground_is_remote() { tbmirror::request(tbmirror::TbAct::QuickSettings); } else { send_keys(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]) },
             Kind::Sep | Kind::Tray => {}
             Kind::App => {
                 dbg(&format!("click app '{}' wins={:?} middle={}", it.name, it.wins, middle));

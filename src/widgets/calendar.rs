@@ -36,8 +36,11 @@ impl Widget for Calendar {
         let (w, h) = (c.w as f32, c.h as f32);
         let card = R { x: 4.0 * s, y: 4.0 * s, w: w - 8.0 * s, h: h - 8.0 * s };
         let rad = 24.0 * s;
-        fill_rrect(c, card, rad, |fy| rgba(255, 255, 255, (0.16 - 0.07 * fy) * op));
-        stroke_rrect(c, card, rad, 1.2 * s, |fy| rgba(255, 255, 255, (0.50 - 0.32 * fy) * op));
+        // Smoked glass: a dark tint under the white ink keeps the text readable on any wallpaper,
+        // white ones included; the thin light rim and top sheen keep it looking like glass.
+        fill_rrect(c, card, rad, |fy| rgba(16, 18, 28, (0.66 - 0.10 * fy) * op));
+        fill_rrect(c, R { h: card.h * 0.45, ..card }, rad, |fy| rgba(255, 255, 255, 0.07 * (1.0 - fy) * op));
+        stroke_rrect(c, card, rad, 1.2 * s, |fy| rgba(255, 255, 255, (0.40 - 0.24 * fy) * op));
 
         let vi = ui_vietnamese();
         let title = if vi { format!("Tháng {} · {}", n.month, n.year) } else { format!("{} {}", MONTH_EN[(n.month as usize - 1) % 12], n.year) };
@@ -58,7 +61,7 @@ impl Widget for Calendar {
             draw_mask(c, &m, cx - m.w as f32 / 2.0, cy - m.h as f32 / 2.0, col);
         };
         for (i, hd) in heads.iter().enumerate() {
-            centered(c, hd, gx + cell_w * (i as f32 + 0.5), top + cell_h * 0.5, 600, rgba(255, 255, 255, 0.5 * op));
+            centered(c, hd, gx + cell_w * (i as f32 + 0.5), top + cell_h * 0.5, 600, rgba(255, 255, 255, 0.66 * op));
         }
         // Weekday of the 1st: days since 1970-01-01 (a Thursday) → Monday = 0.
         let first = days_from_civil(n.year, n.month, 1);
@@ -74,7 +77,7 @@ impl Widget for Calendar {
                 fill_rrect(c, R { x: cx - r, y: cy - r, w: 2.0 * r, h: 2.0 * r }, r, |_| rgba(ac[0], ac[1], ac[2], 0.95 * op));
             }
             let weekend = col == 6;
-            let a = if today { 1.0 } else if weekend { 0.62 } else { 0.9 };
+            let a = if today { 1.0 } else if weekend { 0.72 } else { 0.95 };
             centered(c, &d.to_string(), cx, cy, if today { 700 } else { 400 }, rgba(255, 255, 255, a * op));
         }
         true
