@@ -14,6 +14,7 @@ mod lyrics;
 mod media;
 mod model;
 mod nowplaying;
+mod online;
 mod player;
 mod raster;
 mod sysglass;
@@ -50,6 +51,11 @@ fn native_options(icon: Option<Arc<eframe::egui::IconData>>) -> eframe::NativeOp
 }
 
 fn main() {
+    // `Vire.exe --restore-taskbar`: rescue switch — gives the Windows taskbar back, then exits.
+    if std::env::args().any(|a| a == "--restore-taskbar") {
+        vdock::restore_taskbar_cli();
+        return;
+    }
     // Hidden dev flag: `--preview-dock=out.png [--edge=left|right] [--material=glass|mica|acrylic]`.
     if let Some(out) = std::env::args().find_map(|a| a.strip_prefix("--preview-dock=").map(str::to_owned)) {
         unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
@@ -134,7 +140,7 @@ fn main() {
         let _ = std::fs::write(format!("{o}.log.txt"), format!("video={v}\nout={o}\nok={ok}\nerr={}", img::LAST_ERROR.with(|l| l.borrow().clone())));
         std::process::exit(if ok { 0 } else { 1 });
     }
-    // First run on this PC (or from a new folder): pick the power-saving GPU, then restart once so it applies.
+    // Pick the GPU that drives the screens (power-saving unless a monitor is on the discrete GPU); restart once if it changed.
     if gpu::ensure_power_saving() {
         if let Ok(exe) = std::env::current_exe() {
             if std::process::Command::new(exe).args(std::env::args().skip(1)).spawn().is_ok() { std::process::exit(0); }
@@ -154,7 +160,8 @@ fn main() {
 
     vdock::enable_dark_menus();
     // Any unexpected crash gives the Windows taskbar back before the process ends.
-    std::panic::set_hook(Box::new(|i| { vdock::dbg(&format!("PANIC: {i}")); vdock::emergency_restore(); }));
+    std::panic::set_hook(Box::new(|i| { vdock::dbg(&format!("PANIC: {i}")); vdock::run_log(&format!("PANIC: {i}")); vdock::emergency_restore(); }));
+    vdock::run_log(&format!("start v{} pid {}", env!("CARGO_PKG_VERSION"), std::process::id()));
     // STA COM on the UI thread: WIC, the file dialog and winit's drag & drop all need it.
     unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
     let start_in_tray = std::env::args().any(|a| a == "--tray");

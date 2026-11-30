@@ -1,4 +1,4 @@
-//! Settings + wallpaper library, persisted as JSON in %APPDATA%\DynamicWallpaper.
+﻿//! Settings + wallpaper library, persisted as JSON in %APPDATA%\DynamicWallpaper.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -50,6 +50,9 @@ pub struct Settings {
     pub pause_on_covered: bool,
     /// Also pause the video when a single window fills at least 85% of a monitor.
     pub pause_cover_85: bool,
+    /// Free API keys for "Tải 1 chạm" (made by the user; stay in Data\settings.json).
+    pub pexels_key: String,
+    pub pixabay_key: String,
     pub launch_at_login: bool,
     pub user_paused: bool,
     pub selected_id: Option<String>,
@@ -111,7 +114,9 @@ impl Default for Settings {
             pause_on_battery: false,
             pause_on_fullscreen: true,
             pause_on_covered: true,
-            pause_cover_85: false,
+            pause_cover_85: true,
+            pexels_key: String::new(),
+            pixabay_key: String::new(),
             launch_at_login: false,
             user_paused: false,
             selected_id: None,

@@ -86,7 +86,6 @@ pub(super) fn start() {
                     set_taskbar_autohide(true);
                     // Let Explorer finish sliding it away before it becomes visible-capable again.
                     for _ in 0..40 { clip_now(); std::thread::sleep(Duration::from_millis(10)); }
-                    ghost(false);
                     revealed = None; reveal_end = None;
                 }
             }
@@ -112,16 +111,24 @@ static THREAD: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::n
 /// Makes the Windows taskbars fully transparent (on) or normal again (off). Used while the taskbar is
 /// un-hidden for a moment so its buttons can be pressed: it must never be seen then.
 pub(super) unsafe fn ghost(on: bool) {
+    for h in taskbars() { if on { ghost_one(h) } else { ghost_one_off(h) } }
+}
+
+/// One taskbar window made fully transparent (does nothing when it already is).
+pub(super) unsafe fn ghost_one(h: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED};
-    for h in taskbars() {
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        if on {
-            if ex & WS_EX_LAYERED.0 as isize == 0 { SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize); }
-            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
-        } else if ex & WS_EX_LAYERED.0 as isize != 0 {
-            SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
-        }
+    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if ex & WS_EX_LAYERED.0 as isize == 0 {
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
     }
+}
+
+/// One taskbar window back to normal.
+pub(super) unsafe fn ghost_one_off(h: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED};
+    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if ex & WS_EX_LAYERED.0 as isize != 0 { SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize)); }
 }
 
 /// Clips every Windows taskbar to one pixel, unconditionally (cheap; Explorer may reset it at any moment).
@@ -217,17 +224,160 @@ unsafe fn read(auto: &IUIAutomation, all: &windows::Win32::UI::Accessibility::IU
 
 /// Pins the Windows taskbar keeps as shortcuts (classic apps), re-read every 15 s at most.
 pub(super) fn windows_pins() -> Vec<Pin> {
-    thread_local! { static CACHE: RefCell<Option<(Instant, Vec<Pin>)>> = const { RefCell::new(None) }; }
-    CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.as_ref().map_or(true, |(t, _)| t.elapsed() > Duration::from_secs(15)) { *c = Some((Instant::now(), import_taskbar_pins())); }
-        c.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
-    })
+    // Reading the shortcuts (COM, disk) takes 10-70 ms: done on a worker thread every 15 s; the dock
+    // only picks up the latest list.
+    static CACHE: Mutex<Vec<Pin>> = Mutex::new(Vec::new());
+    static WORKER: std::sync::Once = std::sync::Once::new();
+    WORKER.call_once(|| {
+        let _ = std::thread::Builder::new().name("vire-pins".into()).spawn(|| unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            loop {
+                let v = import_taskbar_pins();
+                if let Ok(mut g) = CACHE.lock() { *g = v; }
+                let f = read_favorites_blob();
+                if let Ok(mut g) = FAV.lock() { *g = f; }
+                std::thread::sleep(Duration::from_secs(15));
+            }
+        });
+    });
+    CACHE.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- the user's own pin order
+//
+// While the taskbar is auto-hidden Windows exposes no buttons, but it still keeps the pins in the
+// registry (`Taskband\Favorites`), in the user's order: file names of the pinned shortcuts (as 8.3
+// short names or full names, ANSI) and, for Store apps, their AppUserModelIDs (UTF-16). Only the
+// *order of appearance* is used — no need to decode the shell item lists.
+
+/// What the Favorites blob mentions, in order: (byte offset, text).
+#[derive(Debug, PartialEq)]
+pub(super) enum FavRef { File(String), Aumid(String) }
+
+pub(super) fn parse_favorites(b: &[u8]) -> Vec<(usize, FavRef)> {
+    let mut out = Vec::new();
+    // ANSI runs ending in .lnk or an 8.3 short name ("FILEEX~1").
+    let mut i = 0;
+    while i < b.len() {
+        if (0x20..0x7F).contains(&b[i]) {
+            let s = i;
+            while i < b.len() && (0x20..0x7F).contains(&b[i]) { i += 1; }
+            if i - s >= 5 {
+                let t = String::from_utf8_lossy(&b[s..i]).to_string();
+                let up = t.to_uppercase();
+                if up.ends_with(".LNK") || up.contains('~') { out.push((s, FavRef::File(t))); }
+            }
+        } else { i += 1; }
+    }
+    // UTF-16 runs shaped like "Package_hash!App".
+    let mut j = 0;
+    while j + 1 < b.len() {
+        if b[j + 1] == 0 && (0x21..0x7F).contains(&b[j]) {
+            let s = j;
+            let mut t = String::new();
+            while j + 1 < b.len() && b[j + 1] == 0 && (0x21..0x7F).contains(&b[j]) { t.push(b[j] as char); j += 2; }
+            if t.len() >= 6 && t.contains('!') && t.contains('_') { out.push((s, FavRef::Aumid(t))); }
+        } else { j += 1; }
+    }
+    out.sort_by_key(|(o, _)| *o);
+    out
+}
+
+/// The registry pin list, re-read by the pins worker every 15 s (never on the dock's thread).
+static FAV: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+fn favorites_blob() -> Option<Vec<u8>> {
+    let _ = windows_pins(); // makes sure the worker runs
+    FAV.lock().ok().and_then(|g| g.clone())
+}
+
+fn read_favorites_blob() -> Option<Vec<u8>> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    unsafe {
+        let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband");
+        let mut n = 0u32;
+        RegGetValueW(HKEY_CURRENT_USER, key, w!("Favorites"), RRF_RT_REG_BINARY, None, None, Some(&mut n)).ok().ok()?;
+        if n == 0 || n > 1 << 20 { return None; }
+        let mut buf = vec![0u8; n as usize];
+        RegGetValueW(HKEY_CURRENT_USER, key, w!("Favorites"), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut n)).ok().ok()?;
+        buf.truncate(n as usize);
+        Some(buf)
+    }
+}
+
+/// Position of a pin in the user's taskbar order (smaller = further left); None if not found.
+pub(super) fn order_of(refs: &[(usize, FavRef)], p: &Pin) -> Option<usize> {
+    let is_aumid = p.key.contains('!');
+    for (off, r) in refs {
+        match r {
+            // (ends_with: a stray printable byte just before the UTF-16 text may stick to its front)
+            FavRef::Aumid(a) if is_aumid && a.to_lowercase().ends_with(&p.key.to_lowercase()) => return Some(*off),
+            FavRef::File(f) if !is_aumid => {
+                // Compare without extension: a pin may launch Vire.exe while the taskbar keeps Vire.lnk.
+                let name = std::path::Path::new(&p.launch).file_stem().map(|s| s.to_string_lossy().to_uppercase()).unwrap_or_default();
+                let f = f.to_uppercase();
+                let f = f.strip_suffix(".LNK").unwrap_or(&f).to_string();
+                if f == name { return Some(*off); }
+                if let Some(t) = f.find('~') {
+                    // 8.3 short name: the first (up to 6) letters of the long name, without spaces / dots.
+                    let short: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).take(t.min(6)).collect();
+                    if t >= 1 && short.len() == t && f[..t] == short { return Some(*off); }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Store apps pinned on the taskbar (they are not .lnk files): (AppUserModelID, order offset).
+pub(super) fn store_pins() -> Vec<(usize, String)> {
+    let Some(b) = favorites_blob() else { return Vec::new() };
+    let mut seen = Vec::new();
+    for (o, r) in parse_favorites(&b) {
+        if let FavRef::Aumid(a) = r { if !seen.iter().any(|(_, x): &(usize, String)| x.eq_ignore_ascii_case(&a)) { seen.push((o, a)); } }
+    }
+    seen
+}
+
+/// Sorts `pins` in the user's taskbar order (unknown ones keep their place after the known ones).
+pub(super) fn sort_like_taskbar(pins: &mut Vec<Pin>) {
+    let Some(b) = favorites_blob() else { return };
+    let refs = parse_favorites(&b);
+    pins.sort_by_key(|p| order_of(&refs, p).unwrap_or(usize::MAX)); // stable: unknown keep their order
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_button;
+    use super::{order_of, parse_button, parse_favorites, FavRef};
+    use crate::model::Pin;
+
+    #[test]
+    fn favorites_order_from_names_and_aumids() {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"\x01\x02TaskBar\x00Zen.lnk\x00\x03");
+        b.extend_from_slice(b"\x00FILEEX~1.LNK\x00\x01");
+        for c in "Claude_abc123!Claude".encode_utf16() { b.extend_from_slice(&c.to_le_bytes()); }
+        b.extend_from_slice(&[0, 0, 0xFF]);
+        b.extend_from_slice(b"\x00UltraSrc.lnk\x00");
+        let refs = parse_favorites(&b);
+        assert!(refs.iter().any(|(_, r)| *r == FavRef::File("Zen.lnk".into())));
+        assert!(refs.iter().any(|(_, r)| *r == FavRef::Aumid("Claude_abc123!Claude".into())));
+        let pin = |key: &str, launch: &str| Pin { key: key.into(), launch: launch.into(), name: String::new(), exe: None };
+        let zen = order_of(&refs, &pin("x", "C:\\t\\Zen.lnk")).unwrap();
+        let fe = order_of(&refs, &pin("y", "C:\\t\\File Explorer.lnk")).unwrap();
+        let cl = order_of(&refs, &pin("Claude_abc123!Claude", "shell:AppsFolder\\Claude_abc123!Claude")).unwrap();
+        let us = order_of(&refs, &pin("z", "C:\\t\\UltraSrc.lnk")).unwrap();
+        assert!(zen < fe && fe < cl && cl < us);
+        assert!(order_of(&refs, &pin("q", "C:\\t\\Nothing.lnk")).is_none());
+    }
+
+    #[test]
+    fn favorites_parser_survives_junk() {
+        assert!(parse_favorites(&[]).is_empty());
+        let _ = parse_favorites(&[0x41]);
+        let _ = parse_favorites(&[0x41, 0, 0x42]);
+    }
+
     #[test]
     fn parses_taskbar_buttons() {
         let b = parse_button("Appid: F0DC299D809B9700", "Zen - 1 running window pinned").unwrap();

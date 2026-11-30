@@ -612,8 +612,12 @@ unsafe fn engine_thread(rx: Receiver<Cmd>, status: Arc<Status>) {
         // start-up is enough.)
         if trim_at.map_or(false, |t| Instant::now() >= t) {
             let playing = status.playing.load(Ordering::Relaxed);
-            if !playing || !trimmed_once { crate::trim_memory(); trimmed_once = true; }
-            trim_at = if playing { None } else { Some(Instant::now() + Duration::from_secs(30)) };
+            // Once only (the decoder's start-up pages). Trimming the working set again and again made
+            // Windows take the dock's own pages away too: the first hover after a quiet spell then had
+            // to fault them all back in = a hitch. Smoothness matters more than a few MB.
+            if !trimmed_once { crate::trim_memory(); trimmed_once = true; }
+            let _ = playing;
+            trim_at = None;
         }
 
         MsgWaitForMultipleObjects(None, false, 100, QS_ALLINPUT);

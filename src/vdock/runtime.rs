@@ -31,7 +31,43 @@ pub(super) fn with_dock_h<T>(h: HWND, f: impl FnOnce(&mut Dock) -> T) -> Option<
     DOCKS.with(|d| d.try_borrow_mut().ok().and_then(|mut g| g.iter_mut().find(|k| k.content == h || k.body == h).map(f)))
 }
 
+thread_local! {
+    /// Steps of the message being handled and how long each took (see `mark`), for the freeze log.
+    static STEPS: RefCell<(Option<Instant>, Vec<(&'static str, f32)>)> = const { RefCell::new((None, Vec::new())) };
+}
+
+/// Records that step `name` just finished (time since the previous mark).
+pub(super) fn mark(name: &'static str) {
+    STEPS.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(t) = s.0 { let ms = t.elapsed().as_secs_f32() * 1e3; s.1.push((name, ms)); }
+        s.0 = Some(Instant::now());
+    });
+}
+
+/// Debug aid: logs any dock message that takes long to handle (a long one freezes the whole dock).
 pub(super) unsafe extern "system" fn content_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let t = Instant::now();
+    STEPS.with(|s| { let mut s = s.borrow_mut(); s.0 = Some(t); s.1.clear(); });
+    let r = content_proc_inner(h, m, wp, lp);
+    let e = t.elapsed();
+    if e > Duration::from_millis(12) { dbg(&format!("SLOW dock message {m:#x} took {:.1} ms", e.as_secs_f32() * 1e3)); }
+    // A right-click runs the context menu inside the message: that is the menu being open, not a freeze.
+    if e > Duration::from_millis(40) && m != WM_RBUTTONUP {
+        // Always-on (rate-limited): a real freeze is recorded even without the debug mode, with the
+        // steps that took the time.
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        let now = crate::model::now_secs() as u32;
+        if now.wrapping_sub(LAST.load(Ordering::Relaxed)) >= 5 {
+            LAST.store(now, Ordering::Relaxed);
+            let steps = STEPS.with(|s| s.borrow().1.iter().filter(|(_, ms)| *ms >= 5.0).map(|(n, ms)| format!("{n} {ms:.0}")).collect::<Vec<_>>().join(", "));
+            crate::vdock::run_log(&format!("dock froze {:.0} ms in message {m:#x} [{steps}]", e.as_secs_f32() * 1e3));
+        }
+    }
+    r
+}
+
+unsafe fn content_proc_inner(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // Mouse position in screen coordinates (the GPU window is wider than the dock), then local.
     let mut sp = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
     if matches!(m, WM_MOUSEMOVE | WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP) { let _ = ClientToScreen(h, &mut sp); }
@@ -48,7 +84,7 @@ pub(super) unsafe extern "system" fn content_proc(h: HWND, m: u32, wp: WPARAM, l
                 d.hover = Some((sp.x as f32, sp.y as f32));
                 d.leave_at = None;
                 let (mx, my) = local(d);
-                if d.cfg.magnify { d.start_anim(); } else if d.hit(mx, my) != prev { d.draw_content(); }
+                if d.cfg.magnify { d.start_anim(); d.frame(false); } else if d.hit(mx, my) != prev { d.draw_content(); }
             });
             return LRESULT(0);
         }
@@ -63,33 +99,40 @@ pub(super) unsafe extern "system" fn content_proc(h: HWND, m: u32, wp: WPARAM, l
             dbg(&format!("mouse up at ({},{}) msg={m:#x} -> {:?}", sp.x, sp.y, target.map(|t| (t.0, t.1))));
             match target {
                 Some((_, Kind::Tray, a)) => { dbg("click on ^"); open_tray_flyout(a) }
-                Some((i, _, _)) => { with_dock_h(h, |d| d.click(i, m == WM_MBUTTONUP)); }
+                Some((i, kind, _)) => {
+                    let t = Instant::now();
+                    with_dock_h(h, |d| d.click(i, m == WM_MBUTTONUP));
+                    if t.elapsed() > Duration::from_millis(40) { crate::vdock::run_log(&format!("click on item {i} ({kind:?}) took {:.0} ms", t.elapsed().as_secs_f32() * 1e3)); }
+                }
                 None => {}
             }
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
             preview::dismiss();
-            let Some((it, a)) = with_dock_h(h, |d| { let (mx, my) = local(d); d.hit(mx, my).map(|i| (d.items[i].clone(), d.anchor(i))) }).flatten() else { return LRESULT(0) };
-            item_context_menu(h, &it, a);
+            let Some((it, a, icon)) = with_dock_h(h, |d| { let (mx, my) = local(d); d.hit(mx, my).map(|i| (d.items[i].clone(), d.anchor(i), d.icons.get(&d.items[i].key).cloned().flatten())) }).flatten() else { return LRESULT(0) };
+            item_context_menu(h, &it, a, icon);
             return LRESULT(0);
         }
         WM_TIMER => {
             match wp.0 {
                 T_ANIM => {
                     with_dock_h(h, |d| {
-                        let moving = d.animate();
-                        if d.shown {
-                            // Length (magnification) and position (auto-hide) both move the slab.
-                            d.draw_body();
-                            d.draw_content();
-                        }
-                        if !moving { d.anim = false; let _ = KillTimer(d.content, T_ANIM); }
+                        // Length (magnification) and position (auto-hide) both move the slab.
+                        let moving = d.frame(true);
+                        if !moving { d.stop_anim(); }
                     });
                 }
                 T_POLL => poll_all(),
                 _ => {}
             }
+            return LRESULT(0);
+        }
+        WM_ANIM_TICK => {
+            with_dock_h(h, |d| {
+                if let Some(p) = &d.pump { p.1.store(false, Ordering::Release); }
+                if d.anim && !d.frame(false) { d.stop_anim(); }
+            });
             return LRESULT(0);
         }
         WM_APPBAR => {
@@ -122,11 +165,6 @@ pub(super) unsafe fn reconcile(d: &mut Dock) {
     }
 }
 
-pub(super) unsafe fn poll(d: &mut Dock) {
-    reconcile(d);
-    poll_common(d, true);
-}
-
 /// Every 100 ms (from the leader's timer): the leader, then each follower dock.
 pub(super) unsafe fn poll_all() {
     crate::watchdog::phase(crate::watchdog::DOCK, "dock:poll");
@@ -136,14 +174,29 @@ pub(super) unsafe fn poll_all() {
 
 unsafe fn poll_all_inner() {
     explorer_watchdog();
+    mark("explorer_watchdog");
     DOCKS.with(|ds| {
         let Ok(mut v) = ds.try_borrow_mut() else { return };
         if v.is_empty() { return; }
+        let t0 = Instant::now();
         if check_quit(&mut v[0]) { teardown_followers(&mut v); return; }
-        poll(&mut v[0]);
+        let t1 = Instant::now();
+        mark("check_quit");
+        reconcile(&mut v[0]);
+        mark("reconcile");
+        poll_common(&mut v[0], true);
+        let t2 = Instant::now();
         let (active, cfg, tick) = (v[0].active, v[0].cfg.clone(), v[0].tick);
         if tick % 10 == 0 || (!active && v.len() > 1) { sync_followers(&mut v, active); }
+        let t3 = Instant::now();
+        mark("sync_followers");
         for f in v.iter_mut().skip(1) { follower_poll(f, active, &cfg); }
+        let t4 = Instant::now();
+        mark("followers");
+        if t4.duration_since(t0) > Duration::from_millis(20) {
+            let ms = |a: Instant, b: Instant| b.duration_since(a).as_secs_f32() * 1e3;
+            dbg(&format!("SLOW poll_all breakdown: check_quit {:.0} / leader poll {:.0} / sync_followers {:.0} / followers {:.0} ms", ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4)));
+        }
     });
     // Window previews: what app icon (with open windows) is the cursor resting on?
     let hover = DOCKS.with(|ds| {
@@ -157,7 +210,28 @@ unsafe fn poll_all_inner() {
         }
         None
     });
+    mark("hover-lookup");
+    let t_pv = Instant::now();
     preview::tick(hover);
+    mark("preview");
+    if t_pv.elapsed() > Duration::from_millis(10) { dbg(&format!("SLOW preview::tick {:.1} ms", t_pv.elapsed().as_secs_f32() * 1e3)); }
+}
+
+/// Monitors that have a fullscreen app, measured on a worker thread every 400 ms: asking Windows
+/// (SHQueryUserNotificationState) can take 30-400 ms, which froze the dock when done on its thread.
+fn fullscreen_rects_cached(own_pid: u32) -> Vec<RECT> {
+    static CELL: std::sync::OnceLock<Arc<Mutex<Vec<RECT>>>> = std::sync::OnceLock::new();
+    let cell = CELL.get_or_init(|| {
+        let c = Arc::new(Mutex::new(Vec::new()));
+        let c2 = c.clone();
+        let _ = std::thread::Builder::new().name("vire-fullscreen".into()).spawn(move || loop {
+            let r = crate::desktop::fullscreen_monitor_rects(own_pid);
+            if let Ok(mut g) = c2.lock() { *g = r; }
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        c
+    });
+    cell.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
 /// Safety net: if File Explorer is gone (ended by mistake, crashed) there is no desktop and no
@@ -196,7 +270,7 @@ pub(super) unsafe fn sync_followers(v: &mut Vec<Dock>, active: bool) {
 pub(super) unsafe fn teardown_followers(v: &mut Vec<Dock>) {
     while v.len() > 1 {
         let mut f = v.pop().unwrap();
-        let _ = KillTimer(f.content, T_ANIM);
+        f.stop_anim();
         if f.appbar { let mut ab = appbar_data(f.content); SHAppBarMessage(ABM_REMOVE, &mut ab); f.appbar = false; }
         f.content_surf.free();
         f.gpu = None;
@@ -228,6 +302,11 @@ pub(super) unsafe fn poll_common(d: &mut Dock, leader: bool) {
     if !d.active || d.menu_open { return; }
     d.tick = d.tick.wrapping_add(1);
     let own_pid = GetCurrentProcessId();
+    // Keep every Windows taskbar (all monitors) hidden: every 100 ms, so one that slides in when the
+    // pointer touches the screen edge is clipped / made transparent again at once.
+    let t_poll = Instant::now();
+    if leader { show_taskbars(false); }
+    let t_tb = t_poll.elapsed();
     // Every 500 ms: app list, clock, keep the Windows taskbar hidden, fullscreen apps.
     // Icons loaded off-thread by now? Show them.
     let mut got_icons = false;
@@ -236,21 +315,29 @@ pub(super) unsafe fn poll_common(d: &mut Dock, leader: bool) {
         if img.is_some() { d.icons.insert(k, img); got_icons = true; }
         else { let e = d.icon_tries.entry(k).or_insert((0, Instant::now())); e.0 += 1; e.1 = Instant::now() + Duration::from_secs(2); } // try again soon
     }
-    if got_icons { d.redraw_all(); }
+    mark("taskbars+icons-in");
+    if got_icons { d.redraw_all(); mark("redraw (new icons)"); }
     if d.tick % 5 == 0 {
+        let t_ri = Instant::now();
         let changed = d.refresh_items(own_pid);
+        mark("refresh_items");
+        if t_ri.elapsed() > Duration::from_millis(10) { dbg(&format!("SLOW refresh_items {:.1} ms", t_ri.elapsed().as_secs_f32() * 1e3)); }
         crate::watchdog::phase(crate::watchdog::DOCK, "dock:taskbars");
-        if leader { show_taskbars(false); }
         crate::watchdog::phase(crate::watchdog::DOCK, "dock:fullscreen-check");
         // Only the dock on the monitor that has the fullscreen app hides; the others stay.
+        let t_fs = Instant::now();
         let fs = !IGNORE_FULLSCREEN.load(Ordering::Relaxed) && {
             let (m, cx, cy) = (d.geo.mon, (d.geo.mon.left + d.geo.mon.right) / 2, (d.geo.mon.top + d.geo.mon.bottom) / 2);
             let _ = m;
-            crate::desktop::fullscreen_monitor_rects(own_pid).iter().any(|r| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
+            fullscreen_rects_cached(own_pid).iter().any(|r| cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom)
         };
+        if t_fs.elapsed() > Duration::from_millis(10) { dbg(&format!("SLOW fullscreen-check {:.1} ms", t_fs.elapsed().as_secs_f32() * 1e3)); }
         if fs != d.fullscreen || d.shown == fs { d.fullscreen = fs; d.set_visible(!fs); }
-        if changed { d.update_appbar(); d.body_drawn = None; d.redraw_all(); }
+        mark("fullscreen/visibility");
+        if changed { d.update_appbar(); d.body_drawn = None; d.redraw_all(); mark("appbar+redraw (items changed)"); }
     }
+    if t_tb > Duration::from_millis(10) { dbg(&format!("SLOW show_taskbars {:.1} ms", t_tb.as_secs_f32() * 1e3)); }
+    if t_poll.elapsed() > Duration::from_millis(25) { dbg(&format!("SLOW poll_common total {:.1} ms", t_poll.elapsed().as_secs_f32() * 1e3)); }
     // Auto-hide: reveal when the cursor touches the dock edge, hide shortly after it leaves.
     if d.cfg.autohide && d.shown {
         let mut p = POINT::default();
@@ -333,8 +420,7 @@ pub(super) unsafe fn takeover(d: &mut Dock) {
 
 /// Give everything back. Idempotent.
 pub(super) unsafe fn restore(d: &mut Dock) {
-    let _ = KillTimer(d.content, T_ANIM);
-    d.anim = false;
+    d.stop_anim();
     d.set_visible(false);
     if d.appbar { let mut ab = appbar_data(d.content); SHAppBarMessage(ABM_REMOVE, &mut ab); d.appbar = false; }
     show_taskbars(true);
@@ -346,6 +432,21 @@ pub(super) unsafe fn restore(d: &mut Dock) {
 /// Last-resort: called from the panic hook so a crash never leaves the user without a taskbar.
 pub fn emergency_restore() {
     unsafe { tbmirror::ghost(false); show_taskbars(true); }
+}
+
+/// `Vire.exe --restore-taskbar`: gives the Windows taskbar back (visible, normal, with the user's own
+/// auto-hide choice) after Vire was killed from outside (Task Manager "End task", a power cut…).
+pub fn restore_taskbar_cli() {
+    unsafe {
+        tbmirror::ghost(false);
+        show_taskbars(true);
+        for h in taskbars() {
+            SetWindowRgn(h, HRGN::default(), true);
+            let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        let mut s = crate::model::AppState::load();
+        if let Some(p) = s.settings.vd_prev_autohide.take() { set_taskbar_autohide(p); s.save(); }
+    }
 }
 
 /// Cleans up whatever an older Vire build (or a crash) may have left on the Windows taskbar.
@@ -363,6 +464,7 @@ pub(super) unsafe fn startup_cleanup(app: &Arc<Mutex<AppState>>) {
 }
 
 pub(super) unsafe fn new_dock(app: Arc<Mutex<AppState>>, shared: Option<Arc<Shared>>, body: HWND, content: HWND) -> Dock {
+    let key_ch = std::sync::mpsc::channel();
     let cfg = VdCfg { enabled: false, edge: Edge::Bottom, autohide: false, magnify: true, clock: true, style: 0, material: Material::Acrylic, pins: vec![], unpinned: vec![] };
     let (icon_tx, icon_rx) = channel();
     Dock {
@@ -370,7 +472,7 @@ pub(super) unsafe fn new_dock(app: Arc<Mutex<AppState>>, shared: Option<Arc<Shar
         gpu_mode: !content.is_invalid() && GetWindowLongPtrW(content, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP.0 as isize != 0, gpu: None, win_rect: (0, 0, 0, 0), active: false, items: vec![], icons: HashMap::new(), icon_tx, icon_rx, icon_wait: std::collections::HashSet::new(), icon_tries: HashMap::new(), win_keys: HashMap::new(), pin_exe: HashMap::new(), order: Vec::new(),
         hover: None, scales: vec![], reveal: 1.0, reveal_target: 1.0, leave_at: None, appbar: false, tick: 0, clock: (String::new(), String::new()),
         fullscreen: false, shown: false, geo: Geo { s: 1.0, slot: 56.0, icon: 44.0, max_icon: 68.0, thick: 62.0, refl_gap: 0.0, refl_len: 0.0, over: 64.0, pad: 0.0, margin: 8.0, len: 100.0, lens: vec![], mon: RECT::default() },
-        anim: false, menu_open: false, body_drawn: None, mon_rect: None, light: false, luma: 0.0, luma_set: false, bounce: Vec::new(),
+        anim: false, anim_t: Instant::now(), frame_t: Instant::now(), frames: 0, cost_sum: 0.0, moving: false, body_t: Instant::now(), key_tx: key_ch.0, key_rx: key_ch.1, key_wait: Default::default(), pump: None, menu_open: false, body_drawn: None, mon_rect: None, light: false, luma: 0.0, luma_set: false, bounce: Vec::new(),
     }
 }
 

@@ -16,3 +16,5 @@ Gặp lỗi? Chạy Vire-debug.bat khi lỗi xảy ra rồi gửi Data\debug.log
 Âm thanh cho Music Visualizer: Vire chỉ phân tích tần số của âm thanh Windows đang phát
 (WASAPI loopback). Không dùng micro, không ghi âm, không lưu, không gửi đi.
 Có thể tắt trong tab Widgets > "Nghe âm thanh hệ thống".
+
+If the Windows taskbar is ever missing after Vire was closed from outside (Task Manager "End task", a crash), double-click Vire-restore-taskbar.bat.

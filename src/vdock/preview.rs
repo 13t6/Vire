@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{
 /// What the cursor rests on: an app icon with open windows.
 pub(super) struct Hover { pub key: String, pub wins: Vec<isize>, pub anchor: Anchor }
 
-struct Cell { src: HWND, thumb: isize, rect: RECT, title: String, minimized: bool }
+struct Cell { src: HWND, thumb: isize, rect: RECT, title: String, minimized: bool, icon: usize }
 
 struct Pv {
     hwnd: HWND,
@@ -34,6 +34,8 @@ struct Pv {
 
 thread_local! { static PV: RefCell<Option<Pv>> = const { RefCell::new(None) }; }
 
+/// A window's own icon, fetched off-thread: wparam = window, lparam = HICON.
+const WM_PV_ICON: u32 = WM_APP + 41;
 const BG: (u8, u8, u8) = (32, 32, 32);
 const HOT: (u8, u8, u8) = (55, 55, 55);
 fn rgb(c: (u8, u8, u8)) -> COLORREF { COLORREF(c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16) }
@@ -111,7 +113,18 @@ unsafe fn show(pv: &mut Pv, h: &Hover) {
             };
             let _ = DwmUpdateThumbnailProperties(thumb, &props);
         }
-        pv.cells.push(Cell { src, thumb, rect, title: window_title(src), minimized });
+        // The class icon is instant; the window's own icon (WM_GETICON) needs an answer from the app,
+        // so it is asked on a worker thread and swapped in when it arrives (WM_PV_ICON).
+        let icon = GetClassLongPtrW(src, GCLP_HICONSM) as usize;
+        let (pvh, sv) = (pv.hwnd.0 as isize, src.0 as isize);
+        let _ = std::thread::Builder::new().name("vire-pv-icon".into()).spawn(move || unsafe {
+            let src = HWND(sv as *mut _);
+            let mut ic = 0usize;
+            let _ = SendMessageTimeoutW(src, WM_GETICON, WPARAM(2 /*ICON_SMALL2*/), LPARAM(0), SMTO_ABORTIFHUNG, 200, Some(&mut ic));
+            if ic == 0 { let _ = SendMessageTimeoutW(src, WM_GETICON, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 200, Some(&mut ic)); }
+            if ic != 0 { let _ = PostMessageW(HWND(pvh as *mut _), WM_PV_ICON, WPARAM(sv as usize), LPARAM(ic as isize)); }
+        });
+        pv.cells.push(Cell { src, thumb, rect, title: window_title(src), minimized, icon });
     }
     pv.key = h.key.clone();
     pv.wins = h.wins.clone();
@@ -188,9 +201,25 @@ fn cell_at(pv: &Pv, x: i32, y: i32) -> Option<usize> {
 }
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let t = Instant::now();
+    let r = proc_inner(h, m, wp, lp);
+    if t.elapsed() > Duration::from_millis(12) { dbg(&format!("SLOW preview message {m:#x} took {:.1} ms", t.elapsed().as_secs_f32() * 1e3)); }
+    r
+}
+
+unsafe fn proc_inner(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (mx, my) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match m {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_PV_ICON => {
+            PV.with(|p| if let Ok(mut g) = p.try_borrow_mut() {
+                if let Some(pv) = g.as_mut() {
+                    for c in pv.cells.iter_mut() { if c.src.0 as isize == wp.0 as isize { c.icon = lp.0 as usize; } }
+                    let _ = InvalidateRect(h, None, true);
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             PV.with(|p| if let Ok(mut g) = p.try_borrow_mut() {
                 if let Some(pv) = g.as_mut() {
@@ -210,8 +239,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if on_x && m == WM_LBUTTONUP { let _ = PostMessageW(src, WM_CLOSE, WPARAM(0), LPARAM(0)); return LRESULT(0); }
                 if m == WM_MBUTTONUP { let _ = PostMessageW(src, WM_CLOSE, WPARAM(0), LPARAM(0)); return LRESULT(0); }
                 dismiss();
-                if IsIconic(src).as_bool() { let _ = ShowWindow(src, SW_RESTORE); }
-                activate(src);
+                // Restoring / raising another app's window waits for that app: on a worker thread.
+                let sv = src.0 as isize;
+                let _ = std::thread::Builder::new().name("vire-activate".into()).spawn(move || unsafe {
+                    let src = HWND(sv as *mut _);
+                    if IsIconic(src).as_bool() { let _ = ShowWindow(src, SW_RESTORE); }
+                    activate(src);
+                });
             }
             LRESULT(0)
         }
@@ -235,13 +269,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         SetTextColor(dc, COLORREF(0x00F5F5F5));
                         // The window's own small icon, then its title (as in the Windows 11 flyout).
                         let isz = (16.0 * pv.s) as i32;
-                        let mut ic = HICON(std::ptr::null_mut());
-                        let mut res = 0usize;
-                        let _ = SendMessageTimeoutW(c.src, WM_GETICON, WPARAM(2 /*ICON_SMALL2*/), LPARAM(0), SMTO_ABORTIFHUNG, 80, Some(&mut res));
-                        if res == 0 { let _ = SendMessageTimeoutW(c.src, WM_GETICON, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 80, Some(&mut res)); }
-                        if res != 0 { ic = HICON(res as *mut _); } else {
-                            let v = GetClassLongPtrW(c.src, GCLP_HICONSM); if v != 0 { ic = HICON(v as *mut _); }
-                        }
+                        let ic = HICON(c.icon as *mut _); // looked up once, when the preview opened (never while painting)
                         let tx = if !ic.is_invalid() {
                             let _ = DrawIconEx(dc, c.rect.left + r8, c.rect.top + ((30.0 * pv.s) as i32 - isz) / 2, ic, isz, isz, 0, None, DI_NORMAL);
                             c.rect.left + r8 + isz + (8.0 * pv.s) as i32

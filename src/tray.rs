@@ -86,7 +86,7 @@ impl Tray {
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
             match e.id.0.as_str() {
                 "open" => request_open(),
-                "quit" => { vdock.shutdown(); engine.shutdown(); std::process::exit(0); }
+                "quit" => { crate::vdock::run_log("exit: Quit chosen in the tray menu"); vdock.shutdown(); engine.shutdown(); std::process::exit(0); }
                 id => {
                     let mut st = state.lock().unwrap();
                     match id {

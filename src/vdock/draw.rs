@@ -18,6 +18,16 @@ impl Dock {
         // Always slot the slab directly *below* the icon layer (never "to the top", which would
         // cover the icons while it slides in).
         if self.body_drawn != Some(key) {
+            // While the icons magnify the slab changes size on every frame, and each resize makes DWM
+            // rebuild the blur region (expensive: this was the stutter when moving the mouse fast).
+            // The plate is painted on the icon layer at full precision, so the blur slab may follow
+            // a little late: at most every 45 ms, and the final size is always applied.
+            if let Some((pw, ph, pm)) = self.body_drawn {
+                static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let off = *OFF.get_or_init(|| std::env::var_os("VIRE_NO_SLAB_THROTTLE").is_some()); // A/B test switch
+                if !off && self.moving && pm == key.2 && self.body_t.elapsed() < Duration::from_millis(45) && (w - pw).abs() < 48 && (h - ph).abs() < 48 { return; }
+            }
+            self.body_t = Instant::now();
             let _ = SetWindowPos(self.body, self.content, x, y, w, h, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             // Blur-behind with an explicit rounded region (documented DWM API): the blur follows
             // our own, softer corner radius. The tint comes from the content layer.
@@ -99,10 +109,18 @@ impl Dock {
         let base = match self.cfg.edge { Edge::Bottom => b.y + b.h - refl_total, Edge::Left => b.x + refl_total, Edge::Right => b.x + b.w - refl_total };
         // Cross-axis centre of the icon zone (clock text, separators).
         let zone_c = if !reflect { if self.vertical() { b.cx() } else { b.cy() } } else { match self.cfg.edge { Edge::Bottom => base - self.geo.icon / 2.0, Edge::Left => base + self.geo.icon / 2.0, Edge::Right => base - self.geo.icon / 2.0 } };
-        if reflect {
-            // No plate. A nearly invisible film keeps the strip clickable / hoverable.
-            c.fill_rrect(b, 6.0 * g_s, |_| rgba(0, 0, 0, 0.008));
-        } else {
+        // A nearly invisible film over the plate AND the zone the magnified icons rise into: fully
+        // transparent pixels of a layered window are click-through, so without it the pointer slipping
+        // between two magnified icons "left" the dock (icons shrank, then grew again: the jerky look
+        // when moving the mouse fast).
+        let rise = (self.geo.max_icon - self.geo.icon) + 6.0 * g_s;
+        let film = match self.cfg.edge {
+            Edge::Bottom => R { x: b.x, y: b.y - rise, w: b.w, h: b.h + rise },
+            Edge::Left => R { x: b.x, y: b.y, w: b.w + rise, h: b.h },
+            Edge::Right => R { x: b.x - rise, y: b.y, w: b.w + rise, h: b.h },
+        };
+        c.fill_rrect(film, 6.0 * g_s, |_| rgba(0, 0, 0, 0.012));
+        if !reflect {
             // Glass skin (also makes the whole slab receive clicks/hover).
             self.paint_glass(c, b);
         }
@@ -295,11 +313,68 @@ impl Dock {
     }
 
     pub(super) unsafe fn start_anim(&mut self) {
-        if !self.anim { self.anim = true; SetTimer(self.content, T_ANIM, 16, None); }
+        if !self.anim {
+            self.anim = true;
+            hires_timer(true); // Windows' timers tick every 15.6 ms by default: a 16 ms timer then fires at 16 or 31 ms = stutter
+            self.anim_t = Instant::now();
+            // A pump thread posts one tick per display refresh (precise with the 1 ms timer, and a
+            // posted message is handled before WM_TIMER, which starves while the mouse floods the queue).
+            // The timer stays as a slow safety net.
+            SetTimer(self.content, T_ANIM, 50, None);
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let flag = Arc::new((AtomicBool::new(true), AtomicBool::new(false)));
+            self.pump = Some(flag.clone());
+            let (hwnd, ms) = (self.content.0 as isize, frame_ms());
+            let _ = std::thread::Builder::new().name("vire-dock-pump".into()).spawn(move || {
+                { use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST}; unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); } }
+                while flag.0.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    if flag.1.swap(true, Ordering::AcqRel) { continue; } // the last tick has not been handled yet
+                    if PostMessageW(HWND(hwnd as *mut _), WM_ANIM_TICK, WPARAM(0), LPARAM(0)).is_err() { flag.1.store(false, Ordering::Release); }
+                }
+            });
+        }
     }
 
-    /// One animation step; returns true while still moving.
+    /// Stops the animation (idempotent).
+    pub(super) unsafe fn stop_anim(&mut self) {
+        if self.anim {
+            self.anim = false;
+            let _ = KillTimer(self.content, T_ANIM);
+            if let Some(p) = self.pump.take() { p.0.store(false, std::sync::atomic::Ordering::Relaxed); }
+            hires_timer(false);
+        }
+    }
+
+    /// One whole frame (animation step + both layers), at most once per ~14 ms: called by the timer and
+    /// by mouse moves (timer messages starve while the mouse floods the queue). Returns true while moving.
+    pub(super) unsafe fn frame(&mut self, force: bool) -> bool {
+        if !force && self.frame_t.elapsed() < Duration::from_millis(frame_ms().saturating_sub(1).max(5)) { return true; }
+        let gap = self.frame_t.elapsed();
+        let t0 = Instant::now();
+        self.frame_t = t0;
+        let moving = self.animate();
+        self.moving = moving;
+        if self.shown { self.draw_body(); self.draw_content(); }
+        if gap < Duration::from_millis(400) { // (a hover that just started has no previous frame to compare with)
+            let cost = t0.elapsed();
+            self.frames = self.frames.wrapping_add(1);
+            self.cost_sum += cost.as_secs_f32() * 1e3;
+            if self.frames % 60 == 0 { dbg(&format!("dock frames: {} so far, average cost {:.2} ms", self.frames, self.cost_sum / 60.0)); self.cost_sum = 0.0; }
+            if cost > Duration::from_millis(frame_ms()) || gap > Duration::from_millis(frame_ms() * 3 + 6) {
+                dbg(&format!("dock frame: cost {:.1} ms, gap since previous {:.1} ms", cost.as_secs_f32() * 1e3, gap.as_secs_f32() * 1e3));
+            }
+        }
+        moving
+    }
+
+    /// One animation step; returns true while still moving. Time-based: the motion is the same
+    /// whether frames come every 8 or every 30 ms.
     pub(super) unsafe fn animate(&mut self) -> bool {
+        let dt = self.anim_t.elapsed().as_secs_f32().clamp(0.001, 0.06);
+        self.anim_t = Instant::now();
+        let k_scale = 1.0 - (-dt / 0.0415).exp(); // was a fixed 0.32 per 16 ms frame
+        let k_reveal = 1.0 - (-dt / 0.0449).exp(); // was 0.30
         let mut moving = false;
         let hover_along = self.hover.map(|(x, y)| if self.vertical() { y } else { x });
         let inside = self.hover_local().map_or(false, |(x, y)| self.hit(x, y).is_some());
@@ -309,14 +384,14 @@ impl Dock {
                 1.0 + (self.geo.max_icon / self.geo.icon - 1.0) * (-d * d * 0.9).exp()
             } else { 1.0 };
             let cur = self.scales[i];
-            let next = cur + (target - cur) * 0.32;
+            let next = cur + (target - cur) * k_scale;
             if (next - target).abs() > 0.003 { moving = true; self.scales[i] = next; } else { self.scales[i] = target; }
         }
         // Launch bounce ends when the app has a window or after ~3 s; it keeps the animation running.
         let items = &self.items;
         self.bounce.retain(|(k, t)| t.elapsed().as_secs_f32() < 3.0 && items.iter().any(|it| it.key == *k && it.wins.is_empty()));
         if !self.bounce.is_empty() { moving = true; }
-        let r = self.reveal + (self.reveal_target - self.reveal) * 0.3;
+        let r = self.reveal + (self.reveal_target - self.reveal) * k_reveal;
         if (r - self.reveal_target).abs() > 0.004 { moving = true; self.reveal = r; } else { self.reveal = self.reveal_target; }
         moving
     }

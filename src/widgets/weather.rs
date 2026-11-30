@@ -68,6 +68,7 @@ struct CacheEntry {
     last_success: Option<Instant>,
     fetching: bool,
     error: Option<String>,
+    error_count: u32,
 }
 
 type CacheKey = (i32, i32);
@@ -78,8 +79,31 @@ fn cache_key(lat: f64, lon: f64) -> CacheKey {
 
 static WEATHER_CACHE: Mutex<Option<HashMap<CacheKey, CacheEntry>>> = Mutex::new(None);
 
+pub fn should_fetch(
+    now: Instant,
+    last_attempt: Instant,
+    last_success: Option<Instant>,
+    error_count: u32,
+) -> bool {
+    if error_count > 0 {
+        // While offline: retry every 2 minutes; switch to 5 minutes only after repeated failures (>= 3).
+        let cooldown = if error_count >= 3 {
+            Duration::from_secs(5 * 60)
+        } else {
+            Duration::from_secs(2 * 60)
+        };
+        now.checked_duration_since(last_attempt).unwrap_or_default() >= cooldown
+    } else if let Some(succ) = last_success {
+        // Normal refresh: every 30 minutes after last successful fetch.
+        now.checked_duration_since(succ).unwrap_or_default() >= Duration::from_secs(30 * 60)
+    } else {
+        // Initial fetch before any success or error
+        true
+    }
+}
+
 fn get_cached(lat: f64, lon: f64) -> (Option<WeatherData>, bool, Option<String>) {
-    let mut lock = WEATHER_CACHE.lock().unwrap();
+    let mut lock = WEATHER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = lock.get_or_insert_with(HashMap::new);
     let k = cache_key(lat, lon);
     if let Some(entry) = map.get(&k) {
@@ -89,29 +113,49 @@ fn get_cached(lat: f64, lon: f64) -> (Option<WeatherData>, bool, Option<String>)
     }
 }
 
+struct FetchGuard {
+    key: CacheKey,
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        let mut lock = WEATHER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = lock.as_mut() {
+            if let Some(entry) = map.get_mut(&self.key) {
+                if entry.fetching {
+                    entry.fetching = false;
+                    if entry.error.is_none() && entry.data.is_none() {
+                        entry.error = Some("Lỗi kết nối mạng".to_string());
+                        entry.error_count = entry.error_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn fetch_weather_async(lat: f64, lon: f64) {
     let now = Instant::now();
     let k = cache_key(lat, lon);
     {
-        let mut lock = WEATHER_CACHE.lock().unwrap();
+        let mut lock = WEATHER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let map = lock.get_or_insert_with(HashMap::new);
+
+        // Do not spawn a second thread while any fetch is in progress
+        if map.values().any(|e| e.fetching) {
+            return;
+        }
+
         let entry = map.entry(k).or_insert_with(|| CacheEntry {
             data: None,
             last_attempt: now.checked_sub(Duration::from_secs(3600)).unwrap_or(now),
             last_success: None,
             fetching: false,
             error: None,
+            error_count: 0,
         });
 
-        if entry.fetching {
-            return;
-        }
-
-        if let Some(succ) = entry.last_success {
-            if now.duration_since(succ) < Duration::from_secs(30 * 60) {
-                return;
-            }
-        } else if entry.error.is_some() && now.duration_since(entry.last_attempt) < Duration::from_secs(5 * 60) {
+        if !should_fetch(now, entry.last_attempt, entry.last_success, entry.error_count) {
             return;
         }
 
@@ -120,6 +164,8 @@ fn fetch_weather_async(lat: f64, lon: f64) {
     }
 
     std::thread::spawn(move || {
+        let _guard = FetchGuard { key: k };
+
         let host = "api.open-meteo.com";
         let path = format!(
             "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto&forecast_days=4",
@@ -134,7 +180,7 @@ fn fetch_weather_async(lat: f64, lon: f64) {
                 })
         });
 
-        let mut lock = WEATHER_CACHE.lock().unwrap();
+        let mut lock = WEATHER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let map = lock.get_or_insert_with(HashMap::new);
         if let Some(entry) = map.get_mut(&k) {
             entry.fetching = false;
@@ -143,9 +189,11 @@ fn fetch_weather_async(lat: f64, lon: f64) {
                     entry.data = Some(data);
                     entry.last_success = Some(Instant::now());
                     entry.error = None;
+                    entry.error_count = 0;
                 }
                 Err(err) => {
                     entry.error = Some(err);
+                    entry.error_count = entry.error_count.saturating_add(1);
                 }
             }
         }
@@ -180,7 +228,7 @@ fn winhttp_get(host: &str, path_and_query: &str) -> Result<Vec<u8>, String> {
         }
         let session = WinHttpHandle(session);
 
-        let _ = WinHttpSetTimeouts(session.0, 8000, 8000, 8000, 8000);
+        let _ = WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000);
 
         let host_w = HSTRING::from(host);
         let connect = WinHttpConnect(session.0, &host_w, INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -203,6 +251,8 @@ fn winhttp_get(host: &str, path_and_query: &str) -> Result<Vec<u8>, String> {
             return Err("WinHttpOpenRequest failed".into());
         }
         let request = WinHttpHandle(request);
+
+        let _ = WinHttpSetTimeouts(request.0, 5000, 5000, 5000, 5000);
 
         WinHttpSendRequest(request.0, None, None, 0, 0, 0)
             .map_err(|e| format!("WinHttpSendRequest error: {e}"))?;
@@ -600,8 +650,8 @@ impl Widget for WeatherWidget {
     fn interval_ms(&self, cfg: &Value, _now: &Now, _audio: bool) -> u32 {
         let lat = cfg.get("lat").and_then(|v| v.as_f64()).unwrap_or(21.0285);
         let lon = cfg.get("lon").and_then(|v| v.as_f64()).unwrap_or(105.8542);
-        let (data, fetching, _) = get_cached(lat, lon);
-        if fetching || data.is_none() {
+        let (data, fetching, error) = get_cached(lat, lon);
+        if fetching || data.is_none() || error.is_some() {
             3_000
         } else {
             60_000
@@ -639,7 +689,7 @@ fn customize(ui: &mut Ui, v: &mut Value) -> bool {
     // 1. City search
     let cur_city = v.get("city").and_then(|x| x.as_str()).unwrap_or("Hà Nội").to_string();
     let mut city_input = {
-        let mut ci = CITY_INPUT.lock().unwrap();
+        let mut ci = CITY_INPUT.lock().unwrap_or_else(|e| e.into_inner());
         if ci.is_none() {
             *ci = Some(cur_city);
         }
@@ -650,13 +700,13 @@ fn customize(ui: &mut Ui, v: &mut Value) -> bool {
         ui.label("Thành phố:");
         let edit = ui.text_edit_singleline(&mut city_input);
         if edit.changed() {
-            *CITY_INPUT.lock().unwrap() = Some(city_input.clone());
+            *CITY_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(city_input.clone());
         }
         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(eframe::egui::Key::Enter));
         let btn = ui.button("Tìm").clicked();
         if (btn || enter) && !city_input.trim().is_empty() {
             let query = city_input.trim().to_string();
-            let mut gs = GEO_STATE.lock().unwrap();
+            let mut gs = GEO_STATE.lock().unwrap_or_else(|e| e.into_inner());
             *gs = Some((query.clone(), GeoState::Searching(query.clone())));
             std::thread::spawn(move || {
                 let enc = url_encode(&query);
@@ -666,7 +716,7 @@ fn customize(ui: &mut Ui, v: &mut Value) -> bool {
                     serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())
                 });
 
-                let mut gs = GEO_STATE.lock().unwrap();
+                let mut gs = GEO_STATE.lock().unwrap_or_else(|e| e.into_inner());
                 match res {
                     Ok(json) => {
                         if let Some(first) = json.get("results").and_then(|r| r.as_array()).and_then(|a| a.first()) {
@@ -687,14 +737,14 @@ fn customize(ui: &mut Ui, v: &mut Value) -> bool {
     });
 
     let cur_state = {
-        let mut gs = GEO_STATE.lock().unwrap();
+        let mut gs = GEO_STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, GeoState::Success(ref res))) = *gs {
             v["city"] = json!(res.name);
             v["lat"] = json!(res.lat);
             v["lon"] = json!(res.lon);
             changed = true;
             let res_clone = res.clone();
-            *CITY_INPUT.lock().unwrap() = Some(res.name.clone());
+            *CITY_INPUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(res.name.clone());
             *gs = Some((res_clone.name.clone(), GeoState::Idle));
             Some(GeoState::Success(res_clone))
         } else {
@@ -765,6 +815,19 @@ fn customize(ui: &mut Ui, v: &mut Value) -> bool {
 mod tests {
     use super::*;
 
+    /// Needs internet: `cargo test --release live_fetch -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_fetch() {
+        let t = Instant::now();
+        let r = winhttp_get("api.open-meteo.com", "/v1/forecast?latitude=10.8230&longitude=106.6297&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto&forecast_days=4");
+        println!("fetch took {:?}: {:?}", t.elapsed(), r.as_ref().map(|b| b.len()));
+        let b = r.expect("fetch");
+        let v: Value = serde_json::from_slice(&b).expect("json");
+        println!("parsed: {:?}", parse_weather_response(&v).is_some());
+        assert!(parse_weather_response(&v).is_some());
+    }
+
     #[test]
     fn test_wmo_code_mapping() {
         assert_eq!(wmo_desc(0), "Trời quang");
@@ -809,5 +872,55 @@ mod tests {
         assert_eq!(data.daily.len(), 3);
         assert_eq!(data.daily[0].date, "2026-11-28");
         assert_eq!(data.daily[0].weather_code, 2);
+    }
+
+    #[test]
+    fn test_retry_timing_decision() {
+        let t0 = Instant::now();
+
+        // 1. Initial state (no previous success, no error yet) -> fetch immediately
+        assert!(should_fetch(t0, t0, None, 0));
+
+        // 2. Just succeeded -> do not fetch immediately
+        assert!(!should_fetch(t0, t0, Some(t0), 0));
+
+        // 3. 10 minutes after success -> do not fetch yet (< 30 min)
+        let t_10m = t0 + Duration::from_secs(10 * 60);
+        assert!(!should_fetch(t_10m, t0, Some(t0), 0));
+
+        // 4. 30 minutes after success -> fetch
+        let t_30m = t0 + Duration::from_secs(30 * 60);
+        assert!(should_fetch(t_30m, t0, Some(t0), 0));
+
+        // 5. First failure (offline): error_count = 1
+        // After 1 minute: should NOT fetch yet (< 2 min)
+        let t_err1 = t0;
+        let t_1m = t_err1 + Duration::from_secs(60);
+        assert!(!should_fetch(t_1m, t_err1, None, 1));
+        // With cached data (last_success is Some), offline retry must still be 2 min:
+        assert!(!should_fetch(t_1m, t_err1, Some(t0.checked_sub(Duration::from_secs(3600)).unwrap_or(t0)), 1));
+
+        // After 2 minutes: should fetch (retry every 2 min while offline)
+        let t_2m = t_err1 + Duration::from_secs(2 * 60);
+        assert!(should_fetch(t_2m, t_err1, None, 1));
+
+        // 6. Second failure: error_count = 2 (still 2 min retry)
+        let t_err2 = t_2m;
+        let t_err2_plus_1m = t_err2 + Duration::from_secs(60);
+        assert!(!should_fetch(t_err2_plus_1m, t_err2, None, 2));
+        let t_err2_plus_2m = t_err2 + Duration::from_secs(2 * 60);
+        assert!(should_fetch(t_err2_plus_2m, t_err2, None, 2));
+
+        // 7. Repeated failures: error_count >= 3 -> switch to 5 min cooldown
+        let t_err3 = t_err2_plus_2m;
+        let t_err3_plus_2m = t_err3 + Duration::from_secs(2 * 60);
+        // At 2 minutes: should NOT fetch yet (because cooldown is now 5 min)
+        assert!(!should_fetch(t_err3_plus_2m, t_err3, None, 3));
+        let t_err3_plus_5m = t_err3 + Duration::from_secs(5 * 60);
+        assert!(should_fetch(t_err3_plus_5m, t_err3, None, 3));
+
+        // 8. Error count = 5 (still repeated failures) -> 5 min cooldown
+        assert!(!should_fetch(t_err3_plus_2m, t_err3, None, 5));
+        assert!(should_fetch(t_err3_plus_5m, t_err3, None, 5));
     }
 }

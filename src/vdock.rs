@@ -71,6 +71,9 @@ const CORNER: f32 = 14.0;
 const WM_MOUSE_LEAVE: u32 = 0x02A3;
 const WM_WAKE: u32 = WM_APP + 21;
 const WM_APPBAR: u32 = WM_APP + 22;
+/// One animation frame, posted by the pump thread at the display's refresh rate (WM_TIMER is
+/// low priority and starves while the mouse floods the queue).
+const WM_ANIM_TICK: u32 = WM_APP + 23;
 const T_POLL: usize = 1;
 const T_ANIM: usize = 2;
 
@@ -81,7 +84,16 @@ impl VDock {
         let tid = Arc::new(AtomicU32::new(0));
         let (s2, t2) = (shared.clone(), tid.clone());
         std::thread::Builder::new().name("vire-dock".into())
-            .spawn(move || unsafe { thread_main(s2, state, t2) }).expect("vire-dock thread");
+            .spawn(move || unsafe {
+                // The dock must answer the pointer at once even when video decoding, a browser or a
+                // build keeps the CPU busy: slightly above normal priority, and registered with
+                // Windows' multimedia scheduler (MMCSS), which reserves CPU time for such threads.
+                use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                let mut task = 0u32;
+                let _ = AvSetMmThreadCharacteristicsW(w!("Games"), &mut task);
+                thread_main(s2, state, t2)
+            }).expect("vire-dock thread");
         VDock { shared, tid }
     }
     fn wake(&self) {
@@ -207,6 +219,20 @@ struct Dock {
     shown: bool,
     geo: Geo,
     anim: bool,
+    /// Time of the last animation step / last drawn frame (time-based easing, frame throttle).
+    anim_t: Instant,
+    frame_t: Instant,
+    frames: u32,
+    cost_sum: f32,
+    /// The magnification is still moving (the blur slab may then lag a little), and when it last resized.
+    moving: bool,
+    body_t: Instant,
+    /// App ids of new windows are looked up on worker threads (see items.rs).
+    key_tx: std::sync::mpsc::Sender<(isize, (String, String))>,
+    key_rx: std::sync::mpsc::Receiver<(isize, (String, String))>,
+    key_wait: std::collections::HashSet<isize>,
+    /// Running while the dock animates: `.0` = keep going, `.1` = a tick is already queued.
+    pump: Option<Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>>,
     menu_open: bool,
     body_drawn: Option<(i32, i32, Material)>,
     /// None = the main monitor (the "leader" dock, which also owns the config and the taskbar
@@ -236,7 +262,7 @@ mod tasks;
 mod tbmirror;
 mod winutil;
 pub use menus::enable_dark_menus;
-pub use runtime::emergency_restore;
+pub use runtime::{emergency_restore, restore_taskbar_cli};
 pub use tasks::dump_background_apps;
 pub use winutil::import_taskbar_pins;
 use items::*;
@@ -244,6 +270,19 @@ use menus::*;
 use runtime::*;
 use tasks::*;
 use winutil::*;
+
+/// Always-on, tiny run log (`Data\run.log`): when Vire started, why it ended (menu Quit, panic).
+/// Lets a "Vire disappeared" report be traced. Trimmed to its last ~100 KB.
+pub(crate) fn run_log(msg: &str) {
+    use std::io::Write;
+    let p = crate::model::data_dir().join("run.log");
+    if std::fs::metadata(&p).map_or(false, |m| m.len() > 200_000) {
+        if let Ok(s) = std::fs::read_to_string(&p) { let _ = std::fs::write(&p, &s[s.len() / 2..].split_once('\n').map_or("", |x| x.1)); }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "{} {msg}", crate::model::now_secs());
+    }
+}
 
 /// Debug trace, only when the VIRE_DEBUG environment variable is set.
 pub(crate) fn dbg(msg: &str) {

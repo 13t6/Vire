@@ -156,6 +156,16 @@ impl Dock {
         let mut ctx = Ctx { list: Vec::new(), pid: own_pid };
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
         self.win_keys.retain(|h, _| ctx.list.iter().any(|w| w.0 as isize == *h));
+        self.key_wait.retain(|h| ctx.list.iter().any(|w| w.0 as isize == *h));
+        while let Ok((hk, k)) = self.key_rx.try_recv() {
+            self.key_wait.remove(&hk);
+            // Vire's own window: the Dock lists it, so the hidden Windows taskbar must not also
+            // make a (blank, unusable) button for it.
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(HWND(hk as *mut _), Some(&mut pid));
+            if pid == own_pid { hide_from_windows_taskbar(HWND(hk as *mut _)); }
+            self.win_keys.insert(hk, k);
+        }
         let fg = GetForegroundWindow().0 as isize;
 
         let mut items: Vec<Item> = vec![Item { kind: Kind::Start, key: "start".into(), name: "Start".into(), launch: None, pinned: true, wins: vec![], active: false, exe: String::new() }];
@@ -206,6 +216,16 @@ impl Dock {
                 if pins.iter().any(|p| p.key.eq_ignore_ascii_case(&l.key)) { continue; }
                 pins.push(l);
             }
+            // Store apps pinned on the taskbar (no .lnk for them): from the registry's pin list.
+            for (_, aumid) in tbmirror::store_pins() {
+                if self.cfg.unpinned.iter().any(|k| k.eq_ignore_ascii_case(&aumid)) { continue; }
+                if pins.iter().any(|p| p.key.eq_ignore_ascii_case(&aumid)) { continue; }
+                let pkg = aumid.split('_').next().unwrap_or(&aumid);
+                let name = pkg.rsplit('.').next().unwrap_or(pkg).to_string();
+                pins.push(Pin { key: aumid.clone(), launch: format!("shell:AppsFolder\\{aumid}"), name, exe: None });
+            }
+            // The user's own order, as the Windows taskbar keeps it.
+            tbmirror::sort_like_taskbar(&mut pins);
             for p in &pins {
                 // Pins saved by older builds have no exe yet: resolve the shortcut once and cache it.
                 let exe = match &p.exe {
@@ -219,14 +239,17 @@ impl Dock {
         for h in ctx.list {
             let hk = h.0 as isize;
             if !self.win_keys.contains_key(&hk) {
-                crate::watchdog::phase(crate::watchdog::DOCK, "dock:items:key_of");
-                self.win_keys.insert(hk, key_of(h));
-                crate::watchdog::phase(crate::watchdog::DOCK, "dock:poll");
-                // Vire's own window: the Dock lists it, so the hidden Windows taskbar must not also
-                // make a (blank, unusable) button for it.
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(h, Some(&mut pid));
-                if pid == own_pid { hide_from_windows_taskbar(h); }
+                // The app id of a new window can take 100+ ms to look up (shell property store, package
+                // query): done on a worker thread; the window joins the dock when the answer arrives.
+                if self.key_wait.insert(hk) {
+                    let tx = self.key_tx.clone();
+                    let _ = std::thread::Builder::new().name("vire-key".into()).spawn(move || unsafe {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        let k = key_of(HWND(hk as *mut _));
+                        let _ = tx.send((hk, k));
+                    });
+                }
+                continue;
             }
             let (key, exe) = self.win_keys[&hk].clone();
             let exe_low = exe.to_lowercase();
@@ -267,7 +290,9 @@ impl Dock {
             items.push(Item { kind: Kind::Clock, key: "clock".into(), name: "Lịch & thông báo".into(), launch: None, pinned: true, wins: vec![], active: false, exe: String::new() });
         }
         let clock = now_clock();
+        let t_bd = Instant::now();
         let light_flipped = self.update_backdrop();
+        if t_bd.elapsed() > Duration::from_millis(5) { dbg(&format!("SLOW update_backdrop {:.1} ms", t_bd.elapsed().as_secs_f32() * 1e3)); }
         let changed = items != self.items || clock != self.clock || light_flipped;
         if changed {
             dbg(&format!("items: {}", items.iter().map(|i| format!("[{:?} '{}' key={} pinned={} wins={}]", i.kind as u8, i.name, i.key, i.pinned, i.wins.len())).collect::<Vec<_>>().join(" ")));
@@ -287,7 +312,9 @@ impl Dock {
                 match src {
                     None => { self.icons.insert(it.key.clone(), None); }
                     // Third miss: the old direct way (known to work for every kind of app), once.
-                    Some(path) if tries >= 3 => { let img = unsafe { load_icon(&path) }; self.icons.insert(it.key.clone(), img); }
+                    // Third miss: give up (a placeholder stays). Loading it here, on the dock's thread,
+                    // could freeze the dock for a moment.
+                    Some(_) if tries >= 3 => { self.icons.insert(it.key.clone(), None); }
                     Some(path) if Instant::now() >= retry_at => {
                         self.icon_wait.insert(it.key.clone());
                         let (tx, key) = (self.icon_tx.clone(), it.key.clone());

@@ -105,7 +105,7 @@ pub(super) const ID_POWER: usize = 23;
 
 /// Right-click menu: the app's own Windows shell menu, with the dock's pin / close / end-task
 /// entries on top.
-pub(super) unsafe fn item_context_menu(h: HWND, it: &Item, a: Anchor) {
+pub(super) unsafe fn item_context_menu(h: HWND, it: &Item, a: Anchor, cached_icon: Option<Img>) {
     let menu = CreatePopupMenu().unwrap_or_default();
     let mut bitmaps: Vec<HBITMAP> = Vec::new();
     let add = |id: usize, text: &str| { let _ = AppendMenuW(menu, MF_STRING, id, &HSTRING::from(text)); };
@@ -115,7 +115,8 @@ pub(super) unsafe fn item_context_menu(h: HWND, it: &Item, a: Anchor) {
             // [app] · Pin / Unpin · End task · Close window.
             let name = if it.pinned || it.exe.is_empty() { it.name.clone() } else { app_name(&it.exe) };
             let l = |vi: &'static str, en: &'static str| if ui_is_vietnamese() { vi } else { en };
-            let app_icon = it.launch.clone().or_else(|| (!it.exe.is_empty()).then(|| it.exe.clone())).and_then(|s| load_icon(&s));
+            // The dock already has the icon: reloading it (shell, disk) delayed the menu.
+            let app_icon = cached_icon.or_else(|| it.launch.clone().or_else(|| (!it.exe.is_empty()).then(|| it.exe.clone())).and_then(|s| load_icon(&s)));
             if it.launch.is_some() {
                 add(ID_OPEN, &name);
                 if let Some(img) = &app_icon { set_menu_bitmap(menu, ID_OPEN, img_bitmap(img), &mut bitmaps); }

@@ -1,4 +1,4 @@
-# Builds Vire.exe (Rust, GNU toolchain), runs the tests and assembles the release package.
+﻿# Builds Vire.exe (Rust, GNU toolchain), runs the tests and assembles the release package.
 # Needs: rustup stable-x86_64-pc-windows-gnu in %USERPROFILE%\.cargo, windres from C:\msys64\ucrt64\bin.
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
@@ -27,8 +27,9 @@ Copy-Item samples\*.mp4 "$dist\samples" -Force
 # settings in %APPDATA%\Vire), never inside the app folder, so nothing personal can end up in
 # what you publish. This step refuses to zip anything but the files listed here.
 Copy-Item tools\Vire-debug.bat $dist -Force
+Copy-Item tools\Vire-restore-taskbar.bat $dist -Force
 Copy-Item tools\README.txt $dist -Force
-$allowed = @("Vire.exe", "Vire-debug.bat", "README.txt") + (Get-ChildItem samples\*.mp4 | ForEach-Object { $_.Name })
+$allowed = @("Vire.exe", "Vire-debug.bat", "Vire-restore-taskbar.bat", "README.txt") + (Get-ChildItem samples\*.mp4 | ForEach-Object { $_.Name })
 # `Data` (your wallpapers, music, settings when running from this folder) is never part of a release.
 if ($stray) { Write-Error "Not releasing: unexpected files in dist: $($stray.FullName -join ', ')"; exit 1 }
 
@@ -45,3 +46,4 @@ $zip = "release\Vire-$ver-win64.zip"
 Compress-Archive -Path (Get-ChildItem $dist | Where-Object { $_.Name -ne "Data" } | ForEach-Object { $_.FullName }) -DestinationPath $zip
 Get-ChildItem $dist -Recurse -File | Where-Object { $_.FullName -notlike "*\Data\*" } | Select-Object Name, @{n='KB';e={[int]($_.Length/1KB)}}
 "Release: $zip ($([int]((Get-Item $zip).Length/1KB)) KB) - Vire.exe + samples only, version $ver"
+

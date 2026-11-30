@@ -172,6 +172,7 @@ pub fn stroke_rrect(c: &mut Canvas, r: R, rad: f32, width: f32, col: impl Fn(f32
 }
 
 /// Premultiplied BGRA image (e.g. an app icon).
+#[derive(Clone)]
 pub struct Img { pub w: i32, pub h: i32, pub px: Vec<u32> }
 
 /// Bilinear-scaled draw of `img` into `dst` with extra `opacity` (fixed-point, two channels per op).

@@ -26,6 +26,7 @@ mod icons;
 pub(crate) mod kit;
 mod music_menu;
 mod music_page;
+mod online;
 mod pages;
 mod player_panel;
 mod theme;
@@ -77,6 +78,7 @@ pub struct App {
     notice: Option<String>,
     /// Freshly imported videos bigger than the screens, waiting for the user's yes/no to shrink them.
     shrink_ask: Vec<String>,
+    online: online::OnlineUi,
     /// How many videos are being shrunk in the background right now.
     shrinking: usize,
     /// Wallpaper that should get music (file dialog opens on the next frame).
@@ -159,12 +161,13 @@ impl App {
         let dev_import = std::env::args().find_map(|a| a.strip_prefix("--dev-import-ui=").map(PathBuf::from));
         let mut app = App {
             state, engine, vdock, pal, glass, material, tab, textures: HashMap::new(), logo, shade, bg_tx, bg_rx,
-            mp: music_page::MusicPage::new(), vol_drag: None, pl_list: false, pl_fav: false, wall_q: String::new(), song_q: String::new(), pl_seek: None, importing: 0, picked: Vec::new(), error: None, tray_pause, tray_mute, rename: None, rename_focus: false, notice: None, music_req: None, shrink_ask: Vec::new(), shrinking: 0,
+            mp: music_page::MusicPage::new(), vol_drag: None, pl_list: false, pl_fav: false, wall_q: String::new(), song_q: String::new(), pl_seek: None, importing: 0, picked: Vec::new(), error: None, tray_pause, tray_mute, rename: None, rename_focus: false, notice: None, music_req: None, shrink_ask: Vec::new(), shrinking: 0, online: Default::default(),
             theme, blur: None, disp_sel: None, blur_prev: None,
             accent_anim: (hud::C_VIOLET, hud::C_VIOLET, -10.0), tab_seen: tab, tab_t0: -10.0,
             hub, wd_q: String::new(), wd_cat: 0, wd_sel: None, wd_prev: HashMap::new(), wd_lease: None,
         };
         app.generate_missing_thumbs();
+        if std::env::args().any(|a| a == "--dev-online") { app.online.open = true; } // hidden test flag
         if let Some(p) = dev_import { app.start_import(vec![p], &cc.egui_ctx); } // hidden test flag
         app
     }
@@ -376,6 +379,7 @@ impl eframe::App for App {
         }
         if self.shrinking > 0 { ctx.request_repaint_after(std::time::Duration::from_millis(500)); }
 
+        if self.online_window(ctx, &mut st.settings) { st.save(); }
         if changed { self.engine.apply(&st); }
         if dock_changed {
             self.vdock.apply(&st.settings);

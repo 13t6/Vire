@@ -74,7 +74,12 @@ impl App {
         if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
         egui::popup_below_widget(ui, pid, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
             ui.set_min_width(300.0);
-            ui.label(RichText::new("Tìm hình nền động ở:").font(semi(13.0)).color(muted()));
+            if pill_button(ui, Some(Icon::Globe), "Tải 1 chạm ngay trong Vire", true).on_hover_text("Tìm video miễn phí trên Pixabay, bấm là tải và đặt làm hình nền").clicked() {
+                self.online.open = true;
+                ui.memory_mut(|m| m.close_popup());
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Hoặc tự tìm ở:").font(semi(13.0)).color(muted()));
             ui.add_space(4.0);
             for (name, sub, url) in SITES {
                 let r = ui.add(egui::Button::new(RichText::new(format!("{name}   ·   {sub}")).font(semi(13.0))).frame(false)).on_hover_text(url);

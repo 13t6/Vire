@@ -1,6 +1,6 @@
 ﻿[package]
 name = "vire"
-version = "1.9.2"
+version = "1.9.3"
 edition = "2021"
 description = "Vire - live wallpaper & dock taskbar for Windows"
 build = "build.rs"
@@ -27,6 +27,7 @@ features = [
     "Storage_Streams",
     "Media_Transcoding",
     "Media_MediaProperties",
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -49,6 +50,7 @@ features = [
     "Win32_System_RemoteDesktop",
     "Win32_Storage_FileSystem",
     "Win32_UI_Controls",
+    "Win32_Media",
     "Win32_Media_Audio",
     "Win32_Networking_WinHttp",
     "Win32_Media_MediaFoundation",

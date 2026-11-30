@@ -38,9 +38,14 @@ pub(super) unsafe fn show_taskbars(show: bool) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
         let clipped = { let r = CreateRectRgn(0, 0, 0, 0); let t = GetWindowRgn(h, r); let _ = DeleteObject(r); t.0 != 0 };
         if show {
+            tbmirror::ghost_one_off(h);
             if clipped { SetWindowRgn(h, HRGN::default(), true); }
             if !visible { let _ = SetWindowPos(h, None, 0, 0, 0, 0, flags | SWP_SHOWWINDOW); }
         } else {
+            // Also fully transparent: with auto-hide the taskbar of EVERY monitor slides in when the
+            // pointer touches the screen edge, and Explorer drops the clip while it does — the
+            // transparency can't be dropped, so it is never seen (and it stays 1 px for clicks).
+            tbmirror::ghost_one(h);
             // Hidden = still running but clipped to a single pixel below the screen edge. A window
             // that is really hidden has no accessible buttons, and the dock reads them (tbmirror).
             if !visible { let _ = SetWindowPos(h, None, 0, 0, 0, 0, flags | SWP_SHOWWINDOW); continue; }
@@ -59,6 +64,33 @@ pub(super) unsafe fn primary_monitor() -> RECT {
     let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(mon, &mut mi);
     mi.rcMonitor
+}
+
+/// Milliseconds per frame of the dock animation: one frame per refresh of the primary display
+/// (7 ms at 144 Hz, 16 at 60 Hz), never faster than 6 ms. Read once.
+pub(super) fn frame_ms() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MS: AtomicU64 = AtomicU64::new(0);
+    let v = MS.load(Ordering::Relaxed);
+    if v != 0 { return v; }
+    let hz = unsafe {
+        let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() { dm.dmDisplayFrequency } else { 60 }
+    };
+    let ms = (1000 / hz.clamp(30, 240) as u64).clamp(6, 33);
+    MS.store(ms, Ordering::Relaxed);
+    ms
+}
+
+/// Timer resolution 1 ms while something animates (counted over all docks), Windows' default otherwise.
+pub(super) unsafe fn hires_timer(on: bool) {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+    // Raised once and kept: switching the timer resolution on and off at every hover reprograms the
+    // system timer each time, which can itself cause micro-stutter system-wide.
+    static N: AtomicI32 = AtomicI32::new(0);
+    let _ = timeEndPeriod;
+    if on && N.swap(1, Ordering::SeqCst) == 0 { timeBeginPeriod(1); }
 }
 
 /// A remote-desktop window (UltraViewer, AnyDesk, TeamViewer, RDP…) is in front: a key press now
@@ -89,8 +121,14 @@ pub(super) unsafe fn launch(target: &str, args: Option<&str>) {
     // could start BEHIND the app you are using. Hand our right to take the foreground on to
     // whatever starts now (ASFW_ANY), the way the Windows taskbar does.
     let _ = AllowSetForegroundWindow(u32::MAX);
-    let a = args.map(HSTRING::from);
-    let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(target), a.as_ref().map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr())), None, SW_SHOWNORMAL);
+    // ShellExecute resolves the shortcut and starts the app: 100-600 ms. On a worker thread, so the
+    // dock keeps moving (it used to freeze for the whole start-up of the app clicked).
+    let (target, args) = (target.to_string(), args.map(str::to_string));
+    let _ = std::thread::Builder::new().name("vire-launch".into()).spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let a = args.as_deref().map(HSTRING::from);
+        let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(target.as_str()), a.as_ref().map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr())), None, SW_SHOWNORMAL);
+    });
 }
 
 pub(super) unsafe fn prop_string(store: &IPropertyStore, key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY) -> Option<String> {
@@ -187,6 +225,8 @@ pub(super) unsafe fn hide_from_windows_taskbar(h: HWND) {
 }
 
 pub(super) fn window_title(h: HWND) -> String {
+    // GetWindowText reads another app's caption straight from the window manager (no message to the
+    // app, so a busy app cannot stall the dock); sending WM_GETTEXT ourselves did exactly that.
     let mut t = [0u16; 128];
     let n = unsafe { GetWindowTextW(h, &mut t) } as usize;
     let s = String::from_utf16_lossy(&t[..n]);

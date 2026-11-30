@@ -24,22 +24,28 @@ impl Dock {
                     return;
                 }
                 let fg = GetForegroundWindow().0 as isize;
-                let wins: Vec<HWND> = it.wins.iter().map(|h| HWND(*h as *mut _)).collect();
-                if let Some(pos) = it.wins.iter().position(|h| *h == fg) {
-                    if wins.len() > 1 {
-                        let next = wins[(pos + 1) % wins.len()];
-                        if IsIconic(next).as_bool() { let _ = ShowWindow(next, SW_RESTORE); }
-                        activate(next);
+                let wins: Vec<isize> = it.wins.clone();
+                let name = it.name.clone();
+                // Raising / restoring / minimising another app's window waits for that app: a busy
+                // browser used to freeze the dock for 100-300 ms on a click. Done on a worker thread
+                // (the dock process owns the foreground right: the click was ours).
+                let _ = std::thread::Builder::new().name("vire-activate".into()).spawn(move || unsafe {
+                    let w = |h: isize| HWND(h as *mut _);
+                    if let Some(pos) = wins.iter().position(|h| *h == fg) {
+                        if wins.len() > 1 {
+                            let next = w(wins[(pos + 1) % wins.len()]);
+                            if IsIconic(next).as_bool() { let _ = ShowWindow(next, SW_RESTORE); }
+                            activate(next);
+                        } else {
+                            let _ = ShowWindow(w(wins[0]), SW_MINIMIZE);
+                        }
                     } else {
-                        let _ = ShowWindow(wins[0], SW_MINIMIZE);
+                        let h = w(wins[0]);
+                        dbg(&format!("click app '{}' wins={:?} fg={} iconic={}", name, wins, fg, IsIconic(h).as_bool()));
+                        if IsIconic(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+                        activate(h);
                     }
-                } else {
-                    let h = wins[0];
-                    dbg(&format!("click app '{}' wins={:?} fg={} iconic={}", it.name, it.wins, fg, IsIconic(h).as_bool()));
-                    if IsIconic(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
-                    activate(h);
-                    dbg(&format!("  after activate: fg={} target={}", GetForegroundWindow().0 as isize, h.0 as isize));
-                }
+                });
             }
         }
     }
